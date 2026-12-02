@@ -42,16 +42,36 @@ apigeecli apps create -n "$APP" -e "$EMAIL" -p "$PRODUCT" "${COMMON[@]}" >/dev/n
   || echo "    ya existe; se reutiliza"
 
 # Si algo de lo anterior fallo por otra causa (permisos, token), este curl falla y corta el script.
-API_KEY=$(curl -sf -H "Authorization: Bearer $APIGEE_TOKEN" \
-  "https://apigee.googleapis.com/v1/organizations/${APIGEE_ORG}/developers/${EMAIL}/apps/${APP}" \
-  | jq -r '.credentials[0].consumerKey')
+APP_JSON=$(curl -sf -H "Authorization: Bearer $APIGEE_TOKEN" \
+  "https://apigee.googleapis.com/v1/organizations/${APIGEE_ORG}/developers/${EMAIL}/apps/${APP}")
+
+# Credencial aprobada que ya incluya el producto (aprobado) de este ambiente.
+API_KEY=$(jq -r --arg p "$PRODUCT" '
+  [ .credentials[]? | select(.status == "approved")
+    | select(any(.apiProducts[]?; .apiproduct == $p and .status == "approved")) ][0].consumerKey // empty' <<<"$APP_JSON")
+NEEDS_PRODUCT=false
+if [ -z "$API_KEY" ]; then
+  # La app ya existia con otra(s) credencial(es): se toma la primera aprobada
+  # y se le agrega el producto (la operacion es aditiva, no quita productos).
+  API_KEY=$(jq -r '[ .credentials[]? | select(.status == "approved") ][0].consumerKey // empty' <<<"$APP_JSON")
+  NEEDS_PRODUCT=true
+fi
 
 # Enmascarar ANTES de cualquier otra salida.
 echo "::add-mask::${API_KEY}"
 
-if [ -z "$API_KEY" ] || [ "$API_KEY" = "null" ]; then
-  echo "No se pudo obtener la API key de la app $APP" >&2
+if [ -z "$API_KEY" ]; then
+  echo "No se pudo obtener una API key aprobada de la app $APP" >&2
   exit 1
+fi
+
+if [ "$NEEDS_PRODUCT" = true ]; then
+  echo "==> La key de $APP no incluye $PRODUCT; agregandolo"
+  # La respuesta trae la consumer key/secret: se descarta.
+  if ! apigeecli apps keys update -n "$APP" -d "$EMAIL" -k "$API_KEY" -p "$PRODUCT" "${COMMON[@]}" >/dev/null 2>&1; then
+    echo "No se pudo agregar $PRODUCT a la key de $APP" >&2
+    exit 1
+  fi
 fi
 
 if [ -n "${GITHUB_ENV:-}" ]; then
