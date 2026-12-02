@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<KeyValueMapOperations continueOnError="false" enabled="true" name="KVM-GetBackendKey" mapIdentifier="poc-config">
+    <DisplayName>KVM-GetBackendKey</DisplayName>
+    <Scope>environment</Scope>
+    <ExpiryTimeInSecs>300</ExpiryTimeInSecs>
+    <Get assignTo="private.backend.apikey">
+        <Key>
+            <Parameter>backend-apikey</Parameter>
+        </Key>
+    </Get>
+</KeyValueMapOperations>

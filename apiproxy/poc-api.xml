@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<APIProxy name="poc-api">
+    <DisplayName>poc-api</DisplayName>
+    <Description>PoC Claro CENAM - migracion Apigee OPDK a Apigee X con CI/CD en GitHub Actions</Description>
+    <BasePaths>/poc/v1</BasePaths>
+    <Policies>
+        <Policy>SA-SpikeArrest</Policy>
+        <Policy>VA-VerifyAPIKey</Policy>
+        <Policy>Q-Quota</Policy>
+        <Policy>KVM-GetBackendKey</Policy>
+        <Policy>AM-SetBackendRequest</Policy>
+        <Policy>AM-SetResponse</Policy>
+    </Policies>
+    <ProxyEndpoints>
+        <ProxyEndpoint>default</ProxyEndpoint>
+    </ProxyEndpoints>
+    <TargetEndpoints>
+        <TargetEndpoint>default</TargetEndpoint>
+    </TargetEndpoints>
+</APIProxy>

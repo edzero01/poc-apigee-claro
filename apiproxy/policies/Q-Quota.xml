@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Quota continueOnError="false" enabled="true" name="Q-Quota" type="rollingwindow">
+    <DisplayName>Q-Quota</DisplayName>
+    <!-- Usa la cuota del API Product si existe; si no, 100 peticiones por minuto -->
+    <Allow count="100" countRef="verifyapikey.VA-VerifyAPIKey.apiproduct.developer.quota.limit"/>
+    <Interval ref="verifyapikey.VA-VerifyAPIKey.apiproduct.developer.quota.interval">1</Interval>
+    <TimeUnit ref="verifyapikey.VA-VerifyAPIKey.apiproduct.developer.quota.timeunit">minute</TimeUnit>
+    <Identifier ref="client_id"/>
+    <Distributed>true</Distributed>
+    <Synchronous>true</Synchronous>
+</Quota>
