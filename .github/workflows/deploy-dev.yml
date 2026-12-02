@@ -1,0 +1,133 @@
+name: Deploy DEV
+
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # comentario en el commit (trazabilidad)
+
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    name: deploy dev
+    needs: ci
+    runs-on: ubuntu-latest
+    environment:
+      name: dev
+      url: ${{ vars.API_BASE_URL }}/poc/v1
+    env:
+      APIGEE_ORG: ${{ vars.APIGEE_ORG }}
+      APIGEE_ENV: dev
+      PROXY_NAME: poc-api
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Descargar bundle (construido por ci en este mismo run)
+        uses: actions/download-artifact@v8
+        with:
+          name: bundle
+
+      - name: Autenticacion y herramientas Apigee
+        uses: ./.github/actions/apigee-setup
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Configurar ambiente (target server y KVM)
+        env:
+          BACKEND_APIKEY: ${{ secrets.BACKEND_APIKEY }}
+        run: bash scripts/config-env.sh "$APIGEE_ENV"
+
+      - name: Importar y desplegar el bundle
+        id: deploy
+        run: |
+          sha256sum -c bundle.sha256
+          COMMON=(-o "$APIGEE_ORG" -t "$APIGEE_TOKEN" --disable-check --no-warnings)
+          REV=$(apigeecli apis create bundle -n "$PROXY_NAME" -p "${PROXY_NAME}-${GITHUB_SHA}.zip" "${COMMON[@]}" | jq -r '.revision')
+          if ! [[ "$REV" =~ ^[0-9]+$ ]]; then
+            echo "::error::No se obtuvo una revision valida al importar el bundle (valor: '$REV')"
+            exit 1
+          fi
+          echo "Revision importada: $REV"
+          apigeecli apis deploy -n "$PROXY_NAME" -v "$REV" -e "$APIGEE_ENV" --ovr --wait "${COMMON[@]}"
+          echo "revision=$REV" >> "$GITHUB_OUTPUT"
+
+      - name: Configurar producto, developer y app
+        run: bash scripts/config-product.sh "$APIGEE_ENV"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Instalar dependencias de pruebas
+        run: pip install -r tests/requirements.txt
+
+      - name: Pruebas de invocacion
+        env:
+          API_BASE_URL: ${{ vars.API_BASE_URL }}
+          EXPECTED_ENV: dev
+          EXPECTED_REVISION: ${{ steps.deploy.outputs.revision }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p evidence
+          pytest tests -v -s --junitxml=evidence/test-dev.xml
+
+      - name: Trazabilidad (release.json y comentario en el commit)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ steps.deploy.outputs.revision }}
+          BUNDLE_SHA256: ${{ needs.ci.outputs.sha256 }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          jq -n \
+            --arg commit "$GITHUB_SHA" \
+            --arg sha256 "$BUNDLE_SHA256" \
+            --argjson revision "$REVISION" \
+            --argjson run_id "$GITHUB_RUN_ID" \
+            --arg environment "$APIGEE_ENV" \
+            '{commit: $commit, bundle_sha256: $sha256, revision: $revision, dev_run_id: $run_id, environment: $environment}' \
+            > release.json
+          mkdir -p evidence
+          cp release.json evidence/
+          cat release.json
+
+          BODY=$(printf '%s\n' \
+            "**Deploy DEV OK** :white_check_mark:" \
+            "" \
+            "- Run: $RUN_URL" \
+            "- Proxy: \`$PROXY_NAME\` en \`$APIGEE_ENV\`" \
+            "- Revision Apigee: \`$REVISION\`" \
+            "- Bundle sha256: \`$BUNDLE_SHA256\`")
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/comments" -f body="$BODY" > /dev/null
+
+          {
+            echo "### Deploy DEV"
+            echo "| Campo | Valor |"
+            echo "|---|---|"
+            echo "| Commit | \`$GITHUB_SHA\` |"
+            echo "| Revision | \`$REVISION\` |"
+            echo "| Bundle sha256 | \`$BUNDLE_SHA256\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publicar release.json (para la promocion a QA)
+        uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: release.json
+          retention-days: 90
+
+      - name: Publicar evidencias
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: evidencias-dev
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 90

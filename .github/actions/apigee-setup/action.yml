@@ -1,0 +1,47 @@
+name: apigee-setup
+description: Autentica contra GCP, exporta APIGEE_TOKEN (enmascarado) e instala apigeecli.
+
+inputs:
+  credentials_json:
+    description: Llave JSON de la service account con permisos sobre Apigee
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # Requiere que el repo ya este en el workspace (checkout antes de esta action).
+    - name: Autenticacion en GCP (llave de service account)
+      uses: google-github-actions/auth@v3
+      with:
+        credentials_json: ${{ inputs.credentials_json }}
+      # --- Alternativa: Workload Identity Federation (sin llave) ---
+      # Si el administrador entrega WIF en lugar de una llave JSON:
+      #   1. En el job que usa esta action:
+      #        permissions:
+      #          id-token: write
+      #          contents: write   # o read, segun lo que necesite el job
+      #   2. Reemplazar el input credentials_json por workload_identity_provider
+      #      y service_account, y en este paso usar:
+      #        with:
+      #          workload_identity_provider: ${{ inputs.workload_identity_provider }}
+      #          # projects/<NUMERO>/locations/global/workloadIdentityPools/<POOL>/providers/<PROVIDER>
+      #          service_account: ${{ inputs.service_account }}
+      #          # <nombre>@<proyecto>.iam.gserviceaccount.com
+      #   3. Guardar ambos valores como variables (no son secretos) y retirar GCP_SA_KEY.
+
+    - name: Instalar gcloud
+      uses: google-github-actions/setup-gcloud@v3
+
+    - name: Exportar APIGEE_TOKEN
+      shell: bash
+      run: |
+        TOKEN="$(gcloud auth print-access-token)"
+        echo "::add-mask::${TOKEN}"
+        echo "APIGEE_TOKEN=${TOKEN}" >> "$GITHUB_ENV"
+        echo "APIGEECLI_NO_USAGE=true" >> "$GITHUB_ENV"
+
+    - name: Instalar apigeecli
+      shell: bash
+      run: |
+        curl -sL https://raw.githubusercontent.com/apigee/apigeecli/main/downloadLatest.sh | sh -
+        echo "$HOME/.apigeecli/bin" >> "$GITHUB_PATH"
