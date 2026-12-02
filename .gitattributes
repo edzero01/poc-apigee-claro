@@ -1,0 +1,14 @@
+# Normalización de fin de línea: LF obligatorio para archivos que se ejecutan
+# o se empaquetan en Linux (runners de GitHub Actions / bundle de Apigee X).
+* text=auto
+*.sh   text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.xml  text eol=lf
+*.json text eol=lf
+*.py   text eol=lf
+
+# Binarios
+*.zip binary
+*.png binary
+*.jpg binary
