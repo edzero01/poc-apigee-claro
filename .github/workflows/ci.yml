@@ -1,0 +1,59 @@
+name: CI
+on:
+  push:
+    branches: [develop]        # temporal: para verlo correr ya; se quita cuando exista deploy-dev
+  pull_request:
+    branches: [develop, main]
+  workflow_call:
+    outputs:
+      sha256:
+        value: ${{ jobs.validar.outputs.sha256 }}
+permissions:
+  contents: read
+jobs:
+  validar:
+    name: validar
+    runs-on: ubuntu-latest
+    outputs:
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Lint del proxy (apigeelint)
+        run: |
+          npm install -g apigeelint
+          apigeelint -s apiproxy -f table.js
+
+      - name: XML bien formado
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libxml2-utils
+          find apiproxy -name '*.xml' -print0 | xargs -0 xmllint --noout
+
+      - name: Revisor de fichas (JSON Schema)
+        run: pipx run check-jsonschema --schemafile schemas/env.schema.json config/*/env.json
+
+      - name: Busqueda de secretos (gitleaks)
+        run: docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest detect --source /repo --no-git --redact -v
+
+      - name: Build del bundle (una sola vez por commit)
+        id: build
+        run: |
+          sed -i "s/__BUILD_SHA__/${GITHUB_SHA}/g" apiproxy/policies/AM-BuildResponse.xml
+          zip -qr "poc-api-${GITHUB_SHA}.zip" apiproxy
+          SUM=$(sha256sum "poc-api-${GITHUB_SHA}.zip" | cut -d' ' -f1)
+          echo "$SUM  poc-api-${GITHUB_SHA}.zip" > bundle.sha256
+          echo "sha256=$SUM" >> "$GITHUB_OUTPUT"
+          echo "### Bundle poc-api-${GITHUB_SHA}.zip" >> "$GITHUB_STEP_SUMMARY"
+          echo "sha256: \`$SUM\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle
+          path: |
+            poc-api-*.zip
+            bundle.sha256
+          retention-days: 30
