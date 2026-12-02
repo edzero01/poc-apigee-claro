@@ -1,0 +1,20 @@
+# Artefactos de build / empaquetado
+*.zip
+bundle.sha256
+release.json
+
+# Credenciales y secretos (nunca versionar)
+sa-*.json
+*.key
+.env
+
+# Evidencias generadas por el pipeline
+evidence/
+evidencias/
+
+# Node
+node_modules/
+
+# Python
+__pycache__/
+.pytest_cache/
