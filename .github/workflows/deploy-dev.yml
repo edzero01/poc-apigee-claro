@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: write   # comentario en el commit (trazabilidad)
+  actions: read     # requerido por ci.yml (job "flujo de ramas"): un workflow llamado
+                    # no puede pedir permisos que el caller no concede
 
 concurrency:
   group: deploy-dev
