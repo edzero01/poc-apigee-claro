@@ -68,17 +68,22 @@ jobs:
           fi
           [ "$TARGET" != "$CURRENT" ] || { echo "::error::La revision $TARGET ya es la activa en $TARGET_ENV"; exit 1; }
 
-          echo "Rollback: $CURRENT -> $TARGET"
+          # Destino menor que la activa = rollback; mayor (revision indicada) = roll-forward.
+          if [ "$TARGET" -gt "$CURRENT" ]; then ACTION="Roll-forward"; else ACTION="Rollback"; fi
+
+          echo "$ACTION: $CURRENT -> $TARGET"
           echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
           echo "target=$TARGET"   >> "$GITHUB_OUTPUT"
+          echo "action=$ACTION"   >> "$GITHUB_OUTPUT"
           {
-            echo "### Rollback \`$PROXY_NAME\` en \`$TARGET_ENV\`"
-            echo "Activa: $CURRENT -> Rollback a: $TARGET"
+            echo "### $ACTION \`$PROXY_NAME\` en \`$TARGET_ENV\`"
+            echo "Activa: $CURRENT -> $ACTION a: $TARGET"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Rollback (redesplegar revision destino)
+      - name: Redesplegar revision destino
         env:
           TARGET: ${{ steps.calc.outputs.target }}
+          ACTION: ${{ steps.calc.outputs.action }}
         run: |
           COMMON=(-o "$APIGEE_ORG" -t "$APIGEE_TOKEN" --disable-check --no-warnings)
           # --ovr reemplaza la revision activa sin downtime; --wait espera a READY.
@@ -86,8 +91,8 @@ jobs:
 
           ACTIVE=$(apigeecli apis listdeploy -n "$PROXY_NAME" "${COMMON[@]}" \
             | jq -r --arg e "$TARGET_ENV" '.deployments[]? | select(.environment == $e) | .revision' | head -1)
-          [ "$ACTIVE" = "$TARGET" ] || { echo "::error::Tras el rollback la revision activa es '$ACTIVE', se esperaba $TARGET"; exit 1; }
-          echo "Revision activa en $TARGET_ENV tras el rollback: $ACTIVE"
+          [ "$ACTIVE" = "$TARGET" ] || { echo "::error::Tras el $ACTION la revision activa es '$ACTIVE', se esperaba $TARGET"; exit 1; }
+          echo "Revision activa en $TARGET_ENV tras el $ACTION: $ACTIVE"
 
       - name: Configurar producto, developer y app
         run: bash scripts/config-product.sh "$TARGET_ENV"
@@ -108,12 +113,13 @@ jobs:
           mkdir -p evidence
           pytest tests -v -s --junitxml="evidence/test-rollback-${TARGET_ENV}.xml"
 
-      - name: Validar que responde la version anterior
+      - name: Validar que responde la revision destino
         id: validar
         env:
           API_BASE_URL: ${{ vars.API_BASE_URL }}
           CURRENT: ${{ steps.calc.outputs.current }}
           TARGET: ${{ steps.calc.outputs.target }}
+          ACTION: ${{ steps.calc.outputs.action }}
         run: |
           mkdir -p evidence
           OUT="evidence/rollback-${TARGET_ENV}-response.txt"
@@ -136,7 +142,8 @@ jobs:
             echo "::error::El servicio responde con la revision '$REV_HDR', se esperaba la $TARGET"
             exit 1
           fi
-          echo "VALIDACION OK: $TARGET_ENV responde con la revision anterior $TARGET (antes $CURRENT)"
+          if [ "$ACTION" = "Roll-forward" ]; then QUE="posterior"; else QUE="anterior"; fi
+          echo "VALIDACION OK ($ACTION): $TARGET_ENV responde con la revision $QUE $TARGET (antes $CURRENT)"
           echo "build_sha=$SHA_HDR" >> "$GITHUB_OUTPUT"
 
       - name: Trazabilidad (comentario en el commit)
@@ -145,6 +152,7 @@ jobs:
           CURRENT: ${{ steps.calc.outputs.current }}
           TARGET: ${{ steps.calc.outputs.target }}
           BUILD_SHA: ${{ steps.validar.outputs.build_sha }}
+          ACTION: ${{ steps.calc.outputs.action }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           # El commit de la revision destino es el que el build inyecto en X-Build-SHA.
@@ -154,8 +162,9 @@ jobs:
             COMMIT="$GITHUB_SHA"; ORIGEN="commit actual del workflow (no se pudo deducir el de la revision $TARGET)"
           fi
 
+          if [ "$ACTION" = "Roll-forward" ]; then ICON=":fast_forward:"; else ICON=":rewind:"; fi
           BODY=$(printf '%s\n' \
-            "**Rollback en ${TARGET_ENV^^}** :rewind:" \
+            "**$ACTION en ${TARGET_ENV^^}** $ICON" \
             "" \
             "- Ambiente: \`$TARGET_ENV\`" \
             "- Proxy: \`$PROXY_NAME\`" \
@@ -170,7 +179,8 @@ jobs:
             --argjson from "$CURRENT" --argjson to "$TARGET" \
             --arg commit "$COMMIT" --argjson run_id "$GITHUB_RUN_ID" \
             --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            '{type: "rollback", environment: $environment, proxy: $proxy, from_revision: $from, to_revision: $to, commit: $commit, run_id: $run_id, rolled_back_at: $at}' \
+            --arg type "${ACTION,,}" \
+            '{type: $type, environment: $environment, proxy: $proxy, from_revision: $from, to_revision: $to, commit: $commit, run_id: $run_id, executed_at: $at}' \
             > "evidence/rollback-${TARGET_ENV}.json"
           cat "evidence/rollback-${TARGET_ENV}.json"
 
