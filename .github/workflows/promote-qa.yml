@@ -202,6 +202,8 @@ jobs:
           pytest tests -v -s --junitxml=evidence/test-qa.xml
 
       - name: Tag semantico sobre el commit de origen
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if ! [[ "$VERSION_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "::error::version_tag '$VERSION_TAG' no cumple el formato vX.Y.Z"
@@ -220,10 +222,18 @@ jobs:
             exit 1
           fi
 
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$VERSION_TAG" "$COMMIT" -m "Release $VERSION_TAG - revision Apigee $REV"
-          git push origin "refs/tags/$VERSION_TAG"
+          # Tag anotado via API de Git (objeto tag + ref). Un `git push` del tag con
+          # GITHUB_TOKEN es rechazado si el commit trae workflows nuevos respecto al
+          # ultimo tag ("refusing to allow a GitHub App to create or update workflow").
+          TAG_SHA=$(gh api "repos/$GITHUB_REPOSITORY/git/tags" \
+            -f tag="$VERSION_TAG" \
+            -f message="Release $VERSION_TAG - revision Apigee $REV" \
+            -f object="$COMMIT" -f type=commit \
+            -f "tagger[name]=github-actions[bot]" \
+            -f "tagger[email]=41898282+github-actions[bot]@users.noreply.github.com" \
+            --jq '.sha')
+          [[ "$TAG_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::No se pudo crear el objeto tag $VERSION_TAG"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$VERSION_TAG" -f sha="$TAG_SHA" > /dev/null
           echo "Tag $VERSION_TAG creado sobre $COMMIT (revision Apigee $REV)"
 
       - name: Trazabilidad (release.json y comentario en el commit)
