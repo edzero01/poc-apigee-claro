@@ -1,8 +1,12 @@
 name: Rollback
 
-# Capacidad #10: rollback a la revision N-1 (o a una revision indicada) en DEV o QA,
+# Capacidad #10: rollback a la revision N-1 (o a una revision indicada) en DEV, QA o PROD,
 # invocacion posterior y validacion de que el servicio responde con la version anterior.
 # No reconstruye ni reimporta: redepliega una revision que ya existe en la org de Apigee.
+#
+# Rama por ambiente: se lanza desde la rama del ambiente (dev: develop, qa: qa,
+# prod: main); los environments solo aceptan despliegues desde su rama.
+#   gh workflow run rollback.yml --ref qa -f environment=qa
 on:
   workflow_dispatch:
     inputs:
@@ -10,7 +14,7 @@ on:
         description: Ambiente donde hacer rollback
         required: true
         type: choice
-        options: [dev, qa]
+        options: [dev, qa, prod]
       revision:
         description: Revision destino (vacio = N-1, la mayor revision menor que la activa)
         required: false
@@ -25,18 +29,49 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Sin environment: valida la rama antes de pedir aprobacion o tocar Apigee.
+  rama:
+    name: validar rama
+    runs-on: ubuntu-latest
+    steps:
+      - name: Rama del ambiente
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+        run: |
+          case "$TARGET_ENV" in
+            dev)  BRANCH=develop ;;
+            qa)   BRANCH=qa ;;
+            prod) BRANCH=main ;;
+            *) echo "::error::Ambiente invalido: $TARGET_ENV"; exit 1 ;;
+          esac
+          if [ "$GITHUB_REF_NAME" != "$BRANCH" ]; then
+            echo "::error::El rollback de $TARGET_ENV se lanza desde la rama $BRANCH: gh workflow run rollback.yml --ref $BRANCH -f environment=$TARGET_ENV"
+            exit 1
+          fi
+          echo "Rollback de $TARGET_ENV desde la rama $BRANCH: OK"
+
   rollback:
     name: rollback ${{ inputs.environment }}
+    needs: rama
     runs-on: ubuntu-latest
     environment:
       name: ${{ inputs.environment }}   # en qa pasa por el gate de aprobacion
-      url: ${{ vars.API_BASE_URL }}/poc/v1
+      url: ${{ vars.API_BASE_URL && format('{0}/poc/v1', vars.API_BASE_URL) || '' }}
     env:
       APIGEE_ORG: ${{ vars.APIGEE_ORG }}
       PROXY_NAME: poc-api
       TARGET_ENV: ${{ inputs.environment }}
       INPUT_REV: ${{ inputs.revision }}
     steps:
+      - name: Ambiente habilitado
+        env:
+          PROD_ENABLED: ${{ vars.PROD_ENABLED }}
+        run: |
+          if [ "$TARGET_ENV" = "prod" ] && [ "$PROD_ENABLED" != "true" ]; then
+            echo "::error::El ambiente prod aun no esta habilitado en Apigee (variable PROD_ENABLED del environment prod != true)"
+            exit 1
+          fi
+
       - uses: actions/checkout@v7
 
       - name: Autenticacion y herramientas Apigee
@@ -47,7 +82,7 @@ jobs:
       - name: Calcular revision destino
         id: calc
         run: |
-          case "$TARGET_ENV" in dev|qa) ;; *) echo "::error::Ambiente invalido: $TARGET_ENV"; exit 1 ;; esac
+          case "$TARGET_ENV" in dev|qa|prod) ;; *) echo "::error::Ambiente invalido: $TARGET_ENV"; exit 1 ;; esac
           COMMON=(-o "$APIGEE_ORG" -t "$APIGEE_TOKEN" --disable-check --no-warnings)
 
           CURRENT=$(apigeecli apis listdeploy -n "$PROXY_NAME" "${COMMON[@]}" \

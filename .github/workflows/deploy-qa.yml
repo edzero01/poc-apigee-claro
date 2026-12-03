@@ -1,0 +1,354 @@
+name: Deploy QA
+
+# Rama por ambiente: el merge del PR develop -> qa despliega en Apigee qa.
+# Promueve la MISMA revision de Apigee construida y probada en DEV (sin reempaquetar),
+# pasa por el gate de aprobacion del environment qa y crea el tag semantico
+# segun el label release:major|minor|patch del PR.
+on:
+  push:
+    branches: [qa]
+
+permissions:
+  contents: read
+  actions: read          # runs y artefactos de Deploy DEV
+  pull-requests: read    # PR de origen y sus labels
+
+concurrency:
+  group: deploy-qa
+  cancel-in-progress: false
+
+jobs:
+  preparar:
+    name: preparar promocion
+    runs-on: ubuntu-latest
+    outputs:
+      pr_number: ${{ steps.pr.outputs.pr_number }}
+      source_sha: ${{ steps.pr.outputs.source_sha }}
+      version_tag: ${{ steps.pr.outputs.version_tag }}
+      dev_run_id: ${{ steps.origen.outputs.dev_run_id }}
+      build_commit: ${{ steps.verificar.outputs.commit }}
+      revision: ${{ steps.verificar.outputs.revision }}
+      bundle_sha256: ${{ steps.verificar.outputs.bundle_sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # historia de develop y tags
+
+      - name: PR de origen y version
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # La asociacion commit -> PR puede tardar unos segundos tras el merge.
+          PR=""
+          for i in 1 2 3 4 5 6; do
+            PR=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+              --jq '[.[] | select(.merged_at != null and .base.ref == "qa")][0] // empty')
+            [ -n "$PR" ] && break
+            sleep 10
+          done
+          [ -n "$PR" ] || { echo "::error::El commit $GITHUB_SHA no proviene de un PR mergeado hacia qa"; exit 1; }
+          NUMBER=$(jq -r '.number' <<<"$PR")
+          HEAD_REF=$(jq -r '.head.ref' <<<"$PR")
+          SOURCE_SHA=$(jq -r '.head.sha' <<<"$PR")
+          [ "$HEAD_REF" = "develop" ] || { echo "::error::El PR #$NUMBER viene de '$HEAD_REF'; hacia qa solo se integra develop"; exit 1; }
+
+          # Lo que queda en qa debe ser exactamente lo que habia en develop.
+          if [ "$(git rev-parse "${GITHUB_SHA}^{tree}")" != "$(git rev-parse "${SOURCE_SHA}^{tree}")" ]; then
+            echo "::error::El contenido de qa ($GITHUB_SHA) difiere del de develop ($SOURCE_SHA)"
+            exit 1
+          fi
+
+          BUMP=$(jq -r '[.labels[].name | select(test("^release:(major|minor|patch)$"))]
+                        | if length == 1 then .[0] | sub("^release:"; "") else "" end' <<<"$PR")
+          [ -n "$BUMP" ] || { echo "::error::El PR #$NUMBER necesita exactamente un label release:major|minor|patch"; exit 1; }
+          LAST=$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
+          NEXT=$(bash scripts/next-version.sh "${LAST:-v0.0.0}" "$BUMP")
+          if git ls-remote --exit-code --tags origin "refs/tags/$NEXT" > /dev/null; then
+            echo "::error::El tag $NEXT ya existe"; exit 1
+          fi
+
+          echo "PR #$NUMBER (develop $SOURCE_SHA) -> version $NEXT (${LAST:-sin tags} + $BUMP)"
+          {
+            echo "pr_number=$NUMBER"
+            echo "source_sha=$SOURCE_SHA"
+            echo "version_tag=$NEXT"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Deploy DEV a promover
+        id: origen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.pr.outputs.source_sha }}
+        run: |
+          # Ultimo commit de develop (siguiendo los merges) que tuvo un Deploy DEV.
+          # Ese run debe ser exitoso y el proxy (apiproxy/) no debe haber cambiado despues:
+          # asi el bundle promovido es identico al que se probo en DEV.
+          RUNS=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-dev.yml/runs?branch=develop&per_page=100" \
+            --jq '.workflow_runs[] | "\(.head_sha) \(.id) \(.status) \(.conclusion)"')
+          BUILD=""; RUN_ID=""
+          for C in $(git rev-list --first-parent "$SOURCE_SHA" | head -200); do
+            MINE=$(awk -v c="$C" '$1 == c' <<<"$RUNS")
+            [ -n "$MINE" ] || continue
+            BUILD="$C"
+            RUN_ID=$(awk '$3 == "completed" && $4 == "success" {print $2; exit}' <<<"$MINE")
+            break
+          done
+          [ -n "$BUILD" ] || { echo "::error::No hay ningun Deploy DEV en la historia de develop hasta $SOURCE_SHA"; exit 1; }
+          [ -n "$RUN_ID" ] || { echo "::error::El ultimo Deploy DEV de develop (commit $BUILD) no termino con exito; corrige DEV antes de promover"; exit 1; }
+          if ! git diff --quiet "$BUILD" "$SOURCE_SHA" -- apiproxy/; then
+            echo "::error::apiproxy/ cambio despues del ultimo Deploy DEV ($BUILD); ese cambio no se ha probado en DEV"
+            exit 1
+          fi
+
+          # El run debe ser de Deploy DEV sobre develop (defensa ante IDs inesperados).
+          INFO=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
+            --jq '{path: .path, conclusion: .conclusion, branch: .head_branch, sha: .head_sha}')
+          [ "$(jq -r .path <<<"$INFO")" = ".github/workflows/deploy-dev.yml" ] || { echo "::error::El run $RUN_ID no es de Deploy DEV"; exit 1; }
+          [ "$(jq -r .branch <<<"$INFO")" = "develop" ] || { echo "::error::El run $RUN_ID no es de develop"; exit 1; }
+
+          echo "Build a promover: commit $BUILD, Deploy DEV run $RUN_ID"
+          echo "dev_run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "dev_sha=$BUILD" >> "$GITHUB_OUTPUT"
+
+      - name: Descargar release.json del run de DEV
+        uses: actions/download-artifact@v8
+        with:
+          name: release
+          run-id: ${{ steps.origen.outputs.dev_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Descargar bundle del run de DEV
+        uses: actions/download-artifact@v8
+        with:
+          name: bundle
+          run-id: ${{ steps.origen.outputs.dev_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Verificar integridad y coherencia
+        id: verificar
+        env:
+          DEV_RUN_ID: ${{ steps.origen.outputs.dev_run_id }}
+          DEV_SHA: ${{ steps.origen.outputs.dev_sha }}
+          VERSION_TAG: ${{ steps.pr.outputs.version_tag }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+        run: |
+          COMMIT=$(jq -r '.commit' release.json)
+          REVISION=$(jq -r '.revision' release.json)
+          SHA256=$(jq -r '.bundle_sha256' release.json)
+          REL_RUN=$(jq -r '.dev_run_id' release.json)
+
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]   || { echo "::error::commit invalido en release.json"; exit 1; }
+          [[ "$REVISION" =~ ^[0-9]+$ ]]       || { echo "::error::revision invalida en release.json"; exit 1; }
+          [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]   || { echo "::error::bundle_sha256 invalido en release.json"; exit 1; }
+          [ "$COMMIT" = "$DEV_SHA" ]          || { echo "::error::release.json no corresponde al commit del run de DEV"; exit 1; }
+          [ "$REL_RUN" = "$DEV_RUN_ID" ]      || { echo "::error::release.json no corresponde al run de DEV"; exit 1; }
+
+          # El bundle descargado es el mismo que se probo en DEV.
+          sha256sum -c bundle.sha256
+          ACTUAL=$(sha256sum "poc-api-${COMMIT}.zip" | cut -d' ' -f1)
+          [ "$ACTUAL" = "$SHA256" ] || { echo "::error::sha256 del bundle ($ACTUAL) distinto al de release.json ($SHA256)"; exit 1; }
+
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
+          echo "bundle_sha256=$SHA256" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Candidato a QA"
+            echo "| Campo | Valor |"
+            echo "|---|---|"
+            echo "| PR | #$PR_NUMBER |"
+            echo "| Version | \`$VERSION_TAG\` |"
+            echo "| Commit de build | \`$COMMIT\` |"
+            echo "| Revision Apigee | \`$REVISION\` |"
+            echo "| Bundle sha256 | \`$SHA256\` |"
+            echo "| Run DEV | $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$DEV_RUN_ID |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: deploy qa
+    needs: preparar
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # comentario en el commit
+      actions: read          # artefactos de otro run y aprobaciones
+      pull-requests: write   # comentario en el PR
+    environment:
+      name: qa               # gate: required reviewers + solo rama qa
+      url: ${{ vars.API_BASE_URL }}/poc/v1
+    env:
+      APIGEE_ORG: ${{ vars.APIGEE_ORG }}
+      APIGEE_ENV: qa
+      PROXY_NAME: poc-api
+      REVISION: ${{ needs.preparar.outputs.revision }}
+      BUILD_COMMIT: ${{ needs.preparar.outputs.build_commit }}
+      BUNDLE_SHA256: ${{ needs.preparar.outputs.bundle_sha256 }}
+      DEV_RUN_ID: ${{ needs.preparar.outputs.dev_run_id }}
+      VERSION_TAG: ${{ needs.preparar.outputs.version_tag }}
+      PR_NUMBER: ${{ needs.preparar.outputs.pr_number }}
+    steps:
+      # Scripts, config y pruebas del commit de qa (mismo contenido que develop).
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # tags (validar y crear el tag)
+
+      - name: Descargar release.json del run de DEV
+        uses: actions/download-artifact@v8
+        with:
+          name: release
+          run-id: ${{ needs.preparar.outputs.dev_run_id }}
+          github-token: ${{ github.token }}
+
+      # Falla antes de desplegar si no se podra crear el tag.
+      - name: Verificar TAG_TOKEN
+        env:
+          TAG_TOKEN: ${{ secrets.TAG_TOKEN }}
+        run: |
+          [ -n "$TAG_TOKEN" ] || { echo "::error::Falta el secret TAG_TOKEN en el ambiente qa (PAT con Contents y Workflows: read/write)"; exit 1; }
+          echo "::add-mask::${TAG_TOKEN}"
+          BASIC=$(printf 'x-access-token:%s' "$TAG_TOKEN" | base64 -w0)
+          echo "::add-mask::${BASIC}"
+          # --dry-run negocia con git-receive-pack (exige escritura) pero no crea ningun ref.
+          if ! git -c "http.https://github.com/.extraheader=" \
+                   -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${BASIC}" \
+                   push --dry-run origin "HEAD:refs/tags/tag-token-check" 2>&1; then
+            echo "::error::TAG_TOKEN no tiene escritura en $GITHUB_REPOSITORY. Revisa el PAT: repo seleccionado y Contents: Read and write."
+            exit 1
+          fi
+          echo "TAG_TOKEN con permiso de escritura"
+
+      - name: Autenticacion y herramientas Apigee
+        uses: ./.github/actions/apigee-setup
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Configurar ambiente (target server y KVM)
+        env:
+          BACKEND_APIKEY: ${{ secrets.BACKEND_APIKEY }}
+        run: bash scripts/config-env.sh "$APIGEE_ENV"
+
+      - name: Desplegar en QA la misma revision probada en DEV
+        run: |
+          COMMON=(-o "$APIGEE_ORG" -t "$APIGEE_TOKEN" --disable-check --no-warnings)
+          # Las revisiones son de la organizacion: la revision de DEV existe y es inmutable.
+          apigeecli apis get -n "$PROXY_NAME" "${COMMON[@]}" \
+            | jq -e --arg r "$REVISION" '.revision | index($r)' > /dev/null \
+            || { echo "::error::La revision $REVISION de $PROXY_NAME no existe en Apigee"; exit 1; }
+          apigeecli apis deploy -n "$PROXY_NAME" -v "$REVISION" -e "$APIGEE_ENV" --ovr --wait "${COMMON[@]}"
+
+      - name: Configurar producto, developer y app
+        run: bash scripts/config-product.sh "$APIGEE_ENV"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Instalar dependencias de pruebas
+        run: pip install -r tests/requirements.txt
+
+      - name: Pruebas de invocacion
+        env:
+          API_BASE_URL: ${{ vars.API_BASE_URL }}
+          EXPECTED_ENV: qa
+          EXPECTED_REVISION: ${{ needs.preparar.outputs.revision }}
+          EXPECTED_SHA: ${{ needs.preparar.outputs.build_commit }}
+        run: |
+          mkdir -p evidence
+          pytest tests -v -s --junitxml=evidence/test-qa.xml
+
+      - name: Tag semantico sobre el commit de qa
+        env:
+          # PAT fine-grained (solo este repo; Contents y Workflows: read/write), secret del
+          # ambiente qa. GITHUB_TOKEN no puede crear un tag cuando el commit trae workflows
+          # nuevos o modificados respecto al tag anterior (no tiene permiso `workflows`).
+          TAG_TOKEN: ${{ secrets.TAG_TOKEN }}
+        run: |
+          [[ "$VERSION_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
+            || { echo "::error::version '$VERSION_TAG' no cumple el formato vX.Y.Z"; exit 1; }
+          if git rev-parse -q --verify "refs/tags/$VERSION_TAG" > /dev/null \
+             || git ls-remote --exit-code --tags origin "refs/tags/$VERSION_TAG" > /dev/null; then
+            echo "::error::El tag $VERSION_TAG ya existe; no se sobrescribe"
+            exit 1
+          fi
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$VERSION_TAG" "$GITHUB_SHA" \
+            -m "Release $VERSION_TAG - revision Apigee $REVISION - build $BUILD_COMMIT"
+
+          # Push con TAG_TOKEN solo en este comando: se anula el header de GITHUB_TOKEN que
+          # deja actions/checkout y el token no se guarda en .git/config.
+          echo "::add-mask::${TAG_TOKEN}"
+          BASIC=$(printf 'x-access-token:%s' "$TAG_TOKEN" | base64 -w0)
+          echo "::add-mask::${BASIC}"
+          git -c "http.https://github.com/.extraheader=" \
+              -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${BASIC}" \
+              push origin "refs/tags/$VERSION_TAG"
+          echo "Tag $VERSION_TAG creado sobre $GITHUB_SHA (revision Apigee $REVISION, build $BUILD_COMMIT)"
+
+      - name: Trazabilidad (release.json, commit y PR)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          APPROVERS=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
+            --jq '[.[] | select(.state == "approved") | .user.login] | unique')
+          DEPLOYED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          jq \
+            --argjson qa_run_id "$GITHUB_RUN_ID" \
+            --argjson approvers "$APPROVERS" \
+            --argjson pr "$PR_NUMBER" \
+            --arg deployed_at "$DEPLOYED_AT" \
+            --arg version_tag "$VERSION_TAG" \
+            --arg qa_commit "$GITHUB_SHA" \
+            '. + {environment: "qa", version_tag: $version_tag, qa_commit: $qa_commit, qa_pr: $pr,
+                  qa_run_id: $qa_run_id, qa_approved_by: $approvers, qa_deployed_at: $deployed_at}' \
+            release.json > release.tmp && mv release.tmp release.json
+          mkdir -p evidence
+          cp release.json evidence/
+          cat release.json
+
+          BODY=$(printf '%s\n' \
+            "**Deploy QA OK** :rocket:" \
+            "" \
+            "- Version: [\`$VERSION_TAG\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$VERSION_TAG)" \
+            "- PR: #$PR_NUMBER" \
+            "- Run QA: $RUN_URL" \
+            "- Run DEV de origen: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$DEV_RUN_ID" \
+            "- Aprobado por: $(jq -r 'join(", ")' <<<"$APPROVERS")" \
+            "- Proxy: \`$PROXY_NAME\` en \`$APIGEE_ENV\`" \
+            "- Revision Apigee: \`$REVISION\` (la misma probada en DEV)" \
+            "- Commit de build: \`$BUILD_COMMIT\`" \
+            "- Bundle sha256: \`$BUNDLE_SHA256\`")
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/comments" -f body="$BODY" > /dev/null
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$BODY" > /dev/null
+
+          {
+            echo "### Deploy QA"
+            echo "| Campo | Valor |"
+            echo "|---|---|"
+            echo "| Version | \`$VERSION_TAG\` |"
+            echo "| PR | #$PR_NUMBER |"
+            echo "| Commit qa | \`$GITHUB_SHA\` |"
+            echo "| Commit de build | \`$BUILD_COMMIT\` |"
+            echo "| Revision | \`$REVISION\` |"
+            echo "| Bundle sha256 | \`$BUNDLE_SHA256\` |"
+            echo "| Aprobado por | $(jq -r 'join(", ")' <<<"$APPROVERS") |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publicar release.json de QA
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-qa
+          path: release.json
+          retention-days: 90
+
+      - name: Publicar evidencias
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: evidencias-qa
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 90

@@ -1,0 +1,254 @@
+name: Deploy PROD
+
+# Rama por ambiente: el merge del PR qa -> main libera en Apigee prod la MISMA
+# revision y version que se probaron en QA, tras el gate del environment prod.
+#
+# Mientras el ambiente prod no exista en Apigee, la variable PROD_ENABLED del
+# environment prod no vale "true": el workflow corre el gate y todas las
+# verificaciones, y omite (con aviso) solo los pasos que tocan Apigee.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read          # runs y artefactos de Deploy QA
+  pull-requests: read    # PR de origen
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+jobs:
+  preparar:
+    name: preparar liberacion
+    runs-on: ubuntu-latest
+    outputs:
+      pr_number: ${{ steps.pr.outputs.pr_number }}
+      source_sha: ${{ steps.pr.outputs.source_sha }}
+      qa_run_id: ${{ steps.qa.outputs.qa_run_id }}
+      version_tag: ${{ steps.release.outputs.version_tag }}
+      build_commit: ${{ steps.release.outputs.build_commit }}
+      revision: ${{ steps.release.outputs.revision }}
+      bundle_sha256: ${{ steps.release.outputs.bundle_sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # historia de qa y tags
+
+      - name: PR de origen
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PR=""
+          for i in 1 2 3 4 5 6; do
+            PR=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+              --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0] // empty')
+            [ -n "$PR" ] && break
+            sleep 10
+          done
+          [ -n "$PR" ] || { echo "::error::El commit $GITHUB_SHA no proviene de un PR mergeado hacia main"; exit 1; }
+          NUMBER=$(jq -r '.number' <<<"$PR")
+          HEAD_REF=$(jq -r '.head.ref' <<<"$PR")
+          SOURCE_SHA=$(jq -r '.head.sha' <<<"$PR")
+          [ "$HEAD_REF" = "qa" ] || { echo "::error::El PR #$NUMBER viene de '$HEAD_REF'; hacia main solo se integra qa"; exit 1; }
+
+          # Lo que queda en main debe ser exactamente lo que se probo en qa.
+          if [ "$(git rev-parse "${GITHUB_SHA}^{tree}")" != "$(git rev-parse "${SOURCE_SHA}^{tree}")" ]; then
+            echo "::error::El contenido de main ($GITHUB_SHA) difiere del de qa ($SOURCE_SHA)"
+            exit 1
+          fi
+          echo "PR #$NUMBER (qa $SOURCE_SHA)"
+          echo "pr_number=$NUMBER" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy QA de origen
+        id: qa
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.pr.outputs.source_sha }}
+        run: |
+          RUN_ID=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-qa.yml/runs?head_sha=$SOURCE_SHA&status=success&per_page=1" \
+            --jq '.workflow_runs[0].id // empty')
+          [ -n "$RUN_ID" ] || { echo "::error::El commit $SOURCE_SHA de qa no tiene un Deploy QA exitoso"; exit 1; }
+          echo "Deploy QA de origen: run $RUN_ID"
+          echo "qa_run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Descargar release.json de QA
+        uses: actions/download-artifact@v8
+        with:
+          name: release-qa
+          run-id: ${{ steps.qa.outputs.qa_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Verificar version y revision
+        id: release
+        env:
+          SOURCE_SHA: ${{ steps.pr.outputs.source_sha }}
+          QA_RUN_ID: ${{ steps.qa.outputs.qa_run_id }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+        run: |
+          TAG=$(jq -r '.version_tag' release.json)
+          REVISION=$(jq -r '.revision' release.json)
+          COMMIT=$(jq -r '.commit' release.json)
+          SHA256=$(jq -r '.bundle_sha256' release.json)
+          QA_COMMIT=$(jq -r '.qa_commit' release.json)
+
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version_tag invalido en release.json"; exit 1; }
+          [[ "$REVISION" =~ ^[0-9]+$ ]]            || { echo "::error::revision invalida en release.json"; exit 1; }
+          [ "$QA_COMMIT" = "$SOURCE_SHA" ]         || { echo "::error::release.json de QA ($QA_COMMIT) no corresponde al commit de qa ($SOURCE_SHA)"; exit 1; }
+          # El tag de la version apunta al commit de qa que se libera.
+          [ "$(git rev-parse "${TAG}^{commit}" 2>/dev/null)" = "$SOURCE_SHA" ] \
+            || { echo "::error::El tag $TAG no apunta al commit de qa $SOURCE_SHA"; exit 1; }
+
+          {
+            echo "version_tag=$TAG"
+            echo "revision=$REVISION"
+            echo "build_commit=$COMMIT"
+            echo "bundle_sha256=$SHA256"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Candidato a PROD"
+            echo "| Campo | Valor |"
+            echo "|---|---|"
+            echo "| PR | #$PR_NUMBER |"
+            echo "| Version | \`$TAG\` |"
+            echo "| Revision Apigee | \`$REVISION\` |"
+            echo "| Commit de build | \`$COMMIT\` |"
+            echo "| Run QA | $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$QA_RUN_ID |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: deploy prod
+    needs: preparar
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # comentario en el commit
+      actions: read          # aprobaciones
+      pull-requests: write   # comentario en el PR
+    environment:
+      name: prod             # gate: required reviewers + solo rama main
+      url: ${{ vars.API_BASE_URL && format('{0}/poc/v1', vars.API_BASE_URL) || '' }}
+    env:
+      APIGEE_ORG: ${{ vars.APIGEE_ORG }}
+      APIGEE_ENV: prod
+      PROXY_NAME: poc-api
+      PROD_ENABLED: ${{ vars.PROD_ENABLED }}
+      REVISION: ${{ needs.preparar.outputs.revision }}
+      BUILD_COMMIT: ${{ needs.preparar.outputs.build_commit }}
+      BUNDLE_SHA256: ${{ needs.preparar.outputs.bundle_sha256 }}
+      VERSION_TAG: ${{ needs.preparar.outputs.version_tag }}
+      QA_RUN_ID: ${{ needs.preparar.outputs.qa_run_id }}
+      PR_NUMBER: ${{ needs.preparar.outputs.pr_number }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Estado del ambiente prod
+        run: |
+          if [ "$PROD_ENABLED" = "true" ]; then
+            echo "PROD_ENABLED=true: se despliega la revision $REVISION ($VERSION_TAG) en Apigee prod"
+          else
+            echo "::notice title=Deploy a Apigee prod omitido::El ambiente prod aun no esta habilitado (variable PROD_ENABLED del environment prod != true). Se desplegaria la revision $REVISION ($VERSION_TAG)."
+            echo "> **Deploy a Apigee prod omitido**: PROD_ENABLED != true. Revision que se desplegaria: \`$REVISION\` (\`$VERSION_TAG\`)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Autenticacion y herramientas Apigee
+        if: env.PROD_ENABLED == 'true'
+        uses: ./.github/actions/apigee-setup
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Configurar ambiente (target server y KVM)
+        if: env.PROD_ENABLED == 'true'
+        env:
+          BACKEND_APIKEY: ${{ secrets.BACKEND_APIKEY }}
+        run: bash scripts/config-env.sh "$APIGEE_ENV"
+
+      - name: Desplegar en PROD la misma revision probada en QA
+        if: env.PROD_ENABLED == 'true'
+        run: |
+          COMMON=(-o "$APIGEE_ORG" -t "$APIGEE_TOKEN" --disable-check --no-warnings)
+          apigeecli apis get -n "$PROXY_NAME" "${COMMON[@]}" \
+            | jq -e --arg r "$REVISION" '.revision | index($r)' > /dev/null \
+            || { echo "::error::La revision $REVISION de $PROXY_NAME no existe en Apigee"; exit 1; }
+          apigeecli apis deploy -n "$PROXY_NAME" -v "$REVISION" -e "$APIGEE_ENV" --ovr --wait "${COMMON[@]}"
+
+      - name: Configurar producto, developer y app
+        if: env.PROD_ENABLED == 'true'
+        run: bash scripts/config-product.sh "$APIGEE_ENV"
+
+      - uses: actions/setup-python@v7
+        if: env.PROD_ENABLED == 'true'
+        with:
+          python-version: '3.12'
+
+      - name: Instalar dependencias de pruebas
+        if: env.PROD_ENABLED == 'true'
+        run: pip install -r tests/requirements.txt
+
+      - name: Pruebas de invocacion
+        if: env.PROD_ENABLED == 'true'
+        env:
+          API_BASE_URL: ${{ vars.API_BASE_URL }}
+          EXPECTED_ENV: prod
+          EXPECTED_REVISION: ${{ needs.preparar.outputs.revision }}
+          EXPECTED_SHA: ${{ needs.preparar.outputs.build_commit }}
+        run: |
+          mkdir -p evidence
+          pytest tests -v -s --junitxml=evidence/test-prod.xml
+
+      - name: Trazabilidad (release.json, commit y PR)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$PROD_ENABLED" = "true" ]; then STATUS="desplegado"; else STATUS="omitido (PROD_ENABLED != true)"; fi
+          APPROVERS=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
+            --jq '[.[] | select(.state == "approved") | .user.login] | unique')
+
+          mkdir -p evidence
+          jq -n \
+            --arg environment prod --arg status "$STATUS" \
+            --arg version_tag "$VERSION_TAG" --argjson revision "$REVISION" \
+            --arg build_commit "$BUILD_COMMIT" --arg bundle_sha256 "$BUNDLE_SHA256" \
+            --arg prod_commit "$GITHUB_SHA" --argjson pr "$PR_NUMBER" \
+            --argjson qa_run_id "$QA_RUN_ID" --argjson prod_run_id "$GITHUB_RUN_ID" \
+            --argjson approvers "$APPROVERS" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{environment: $environment, status: $status, version_tag: $version_tag, revision: $revision,
+              commit: $build_commit, bundle_sha256: $bundle_sha256, prod_commit: $prod_commit, prod_pr: $pr,
+              qa_run_id: $qa_run_id, prod_run_id: $prod_run_id, prod_approved_by: $approvers, prod_at: $at}' \
+            > evidence/release-prod.json
+          cat evidence/release-prod.json
+
+          BODY=$(printf '%s\n' \
+            "**Liberacion PROD: $STATUS** :package:" \
+            "" \
+            "- Version: [\`$VERSION_TAG\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$VERSION_TAG)" \
+            "- PR: #$PR_NUMBER" \
+            "- Run PROD: $RUN_URL" \
+            "- Run QA de origen: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$QA_RUN_ID" \
+            "- Aprobado por: $(jq -r 'join(", ")' <<<"$APPROVERS")" \
+            "- Revision Apigee: \`$REVISION\` (la misma probada en DEV y QA)" \
+            "- Commit de build: \`$BUILD_COMMIT\`")
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/comments" -f body="$BODY" > /dev/null
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$BODY" > /dev/null
+
+          {
+            echo "### Liberacion PROD: $STATUS"
+            echo "| Campo | Valor |"
+            echo "|---|---|"
+            echo "| Version | \`$VERSION_TAG\` |"
+            echo "| Revision | \`$REVISION\` |"
+            echo "| Commit main | \`$GITHUB_SHA\` |"
+            echo "| Aprobado por | $(jq -r 'join(", ")' <<<"$APPROVERS") |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publicar evidencias
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: evidencias-prod
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 90

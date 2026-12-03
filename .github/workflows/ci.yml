@@ -1,7 +1,9 @@
 name: CI
 on:
   pull_request:
-    branches: [develop, main]
+    branches: [develop, qa, main]
+    # labeled/unlabeled: el label release:* del PR hacia qa se revalida al cambiarlo.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_call:
     outputs:
       sha256:
@@ -61,3 +63,56 @@ jobs:
             poc-api-*.zip
             bundle.sha256
           retention-days: 90
+
+  # Modelo de rama por ambiente: develop (dev) -> qa (qa) -> main (prod).
+  # Es un check requerido por el ruleset de las tres ramas.
+  flujo:
+    name: flujo de ramas
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # tags para calcular la siguiente version
+
+      - name: Validar origen del PR, label de version y despliegue previo
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          case "$BASE_REF" in
+            develop)
+              case "$HEAD_REF" in
+                qa|main) echo "::error::No se integra '$HEAD_REF' hacia develop: el flujo es develop -> qa -> main"; exit 1 ;;
+              esac
+              echo "PR $HEAD_REF -> develop: OK (al hacer merge se despliega en DEV)"
+              ;;
+            qa)
+              [ "$HEAD_REF" = "develop" ] || { echo "::error::Los PR hacia qa solo pueden venir de develop (este viene de '$HEAD_REF')"; exit 1; }
+              BUMP=$(jq -r '[.[] | select(test("^release:(major|minor|patch)$"))] | if length == 1 then .[0] | sub("^release:"; "") else "" end' <<<"$LABELS")
+              [ -n "$BUMP" ] || { echo "::error::El PR hacia qa necesita exactamente un label: release:major, release:minor o release:patch"; exit 1; }
+              LAST=$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
+              NEXT=$(bash scripts/next-version.sh "${LAST:-v0.0.0}" "$BUMP")
+              if git ls-remote --exit-code --tags origin "refs/tags/$NEXT" > /dev/null; then
+                echo "::error::El tag $NEXT ya existe"; exit 1
+              fi
+              echo "PR develop -> qa: OK. Version al desplegar en QA: $NEXT (ultima ${LAST:-ninguna}, incremento $BUMP)"
+              echo "### Version que se creara en QA: \`$NEXT\` (${LAST:-sin tags} + $BUMP)" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            main)
+              [ "$HEAD_REF" = "qa" ] || { echo "::error::Los PR hacia main solo pueden venir de qa (este viene de '$HEAD_REF')"; exit 1; }
+              # Solo llega a prod lo que ya se desplego y probo en QA.
+              OK=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-qa.yml/runs?head_sha=$HEAD_SHA&status=success" --jq '.total_count')
+              [ "${OK:-0}" -gt 0 ] || { echo "::error::El commit $HEAD_SHA de qa no tiene un Deploy QA exitoso"; exit 1; }
+              TAG=$(git tag --points-at "$HEAD_SHA" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
+              [ -n "$TAG" ] || { echo "::error::El commit $HEAD_SHA de qa no tiene tag de version"; exit 1; }
+              echo "PR qa -> main: OK. Version a liberar en prod: $TAG"
+              echo "### Version que se liberara en prod: \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+          esac

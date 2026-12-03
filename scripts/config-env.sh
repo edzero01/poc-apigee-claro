@@ -3,15 +3,15 @@
 #   - target server (crea o actualiza)
 #   - KVM de ambiente y su entrada secreta
 #
-# Uso:      bash scripts/config-env.sh <dev|qa>
+# Uso:      bash scripts/config-env.sh <dev|qa|prod>
 # Requiere: APIGEE_ORG, APIGEE_TOKEN, BACKEND_APIKEY; apigeecli y jq en el PATH.
 # El valor de BACKEND_APIKEY NUNCA se imprime.
 set -euo pipefail
 
 ENV_NAME="${1:-}"
 case "$ENV_NAME" in
-  dev|qa) ;;
-  *) echo "Uso: $0 <dev|qa>" >&2; exit 2 ;;
+  dev|qa|prod) ;;
+  *) echo "Uso: $0 <dev|qa|prod>" >&2; exit 2 ;;
 esac
 
 : "${APIGEE_ORG:?Falta APIGEE_ORG}"
