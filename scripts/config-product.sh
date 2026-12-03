@@ -2,14 +2,14 @@
 # Crea (si no existen) el API product, el developer y la app de config/<env>/env.json,
 # obtiene la API key de la app y la exporta enmascarada a GITHUB_ENV como API_KEY.
 #
-# Uso:      bash scripts/config-product.sh <dev|qa>
+# Uso:      bash scripts/config-product.sh <dev|qa|prod>
 # Requiere: APIGEE_ORG, APIGEE_TOKEN; apigeecli, jq y curl en el PATH.
 set -euo pipefail
 
 ENV_NAME="${1:-}"
 case "$ENV_NAME" in
-  dev|qa) ;;
-  *) echo "Uso: $0 <dev|qa>" >&2; exit 2 ;;
+  dev|qa|prod) ;;
+  *) echo "Uso: $0 <dev|qa|prod>" >&2; exit 2 ;;
 esac
 
 : "${APIGEE_ORG:?Falta APIGEE_ORG}"
