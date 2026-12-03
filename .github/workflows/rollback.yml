@@ -1,0 +1,192 @@
+name: Rollback
+
+# Capacidad #10: rollback a la revision N-1 (o a una revision indicada) en DEV o QA,
+# invocacion posterior y validacion de que el servicio responde con la version anterior.
+# No reconstruye ni reimporta: redepliega una revision que ya existe en la org de Apigee.
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Ambiente donde hacer rollback
+        required: true
+        type: choice
+        options: [dev, qa]
+      revision:
+        description: Revision destino (vacio = N-1, la mayor revision menor que la activa)
+        required: false
+        default: ''
+
+permissions:
+  contents: write   # comentario de trazabilidad en el commit
+
+concurrency:
+  # Un solo rollback a la vez por ambiente.
+  group: rollback-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    name: rollback ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}   # en qa pasa por el gate de aprobacion
+      url: ${{ vars.API_BASE_URL }}/poc/v1
+    env:
+      APIGEE_ORG: ${{ vars.APIGEE_ORG }}
+      PROXY_NAME: poc-api
+      TARGET_ENV: ${{ inputs.environment }}
+      INPUT_REV: ${{ inputs.revision }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Autenticacion y herramientas Apigee
+        uses: ./.github/actions/apigee-setup
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Calcular revision destino
+        id: calc
+        run: |
+          case "$TARGET_ENV" in dev|qa) ;; *) echo "::error::Ambiente invalido: $TARGET_ENV"; exit 1 ;; esac
+          COMMON=(-o "$APIGEE_ORG" -t "$APIGEE_TOKEN" --disable-check --no-warnings)
+
+          CURRENT=$(apigeecli apis listdeploy -n "$PROXY_NAME" "${COMMON[@]}" \
+            | jq -r --arg e "$TARGET_ENV" '.deployments[]? | select(.environment == $e) | .revision' | head -1)
+          [[ "$CURRENT" =~ ^[0-9]+$ ]] || { echo "::error::$PROXY_NAME no tiene una revision desplegada en $TARGET_ENV"; exit 1; }
+
+          REVISIONS=$(apigeecli apis get -n "$PROXY_NAME" "${COMMON[@]}" | jq -r '.revision[]' | sort -n)
+          echo "Revisiones de $PROXY_NAME en la org: $(echo $REVISIONS)"
+          echo "Revision activa en $TARGET_ENV: $CURRENT"
+
+          if [ -n "$INPUT_REV" ]; then
+            [[ "$INPUT_REV" =~ ^[0-9]+$ ]] || { echo "::error::revision debe ser numerica: '$INPUT_REV'"; exit 1; }
+            grep -qx "$INPUT_REV" <<<"$REVISIONS" || { echo "::error::La revision $INPUT_REV no existe en $PROXY_NAME"; exit 1; }
+            TARGET="$INPUT_REV"
+          else
+            TARGET=$(awk -v c="$CURRENT" '$1 < c' <<<"$REVISIONS" | sort -n | tail -1)
+            [ -n "$TARGET" ] || { echo "::error::No hay una revision anterior a la $CURRENT para hacer rollback en $TARGET_ENV"; exit 1; }
+          fi
+          [ "$TARGET" != "$CURRENT" ] || { echo "::error::La revision $TARGET ya es la activa en $TARGET_ENV"; exit 1; }
+
+          echo "Rollback: $CURRENT -> $TARGET"
+          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
+          echo "target=$TARGET"   >> "$GITHUB_OUTPUT"
+          {
+            echo "### Rollback \`$PROXY_NAME\` en \`$TARGET_ENV\`"
+            echo "Activa: $CURRENT -> Rollback a: $TARGET"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Rollback (redesplegar revision destino)
+        env:
+          TARGET: ${{ steps.calc.outputs.target }}
+        run: |
+          COMMON=(-o "$APIGEE_ORG" -t "$APIGEE_TOKEN" --disable-check --no-warnings)
+          # --ovr reemplaza la revision activa sin downtime; --wait espera a READY.
+          apigeecli apis deploy -n "$PROXY_NAME" -v "$TARGET" -e "$TARGET_ENV" --ovr --wait "${COMMON[@]}"
+
+          ACTIVE=$(apigeecli apis listdeploy -n "$PROXY_NAME" "${COMMON[@]}" \
+            | jq -r --arg e "$TARGET_ENV" '.deployments[]? | select(.environment == $e) | .revision' | head -1)
+          [ "$ACTIVE" = "$TARGET" ] || { echo "::error::Tras el rollback la revision activa es '$ACTIVE', se esperaba $TARGET"; exit 1; }
+          echo "Revision activa en $TARGET_ENV tras el rollback: $ACTIVE"
+
+      - name: Configurar producto, developer y app
+        run: bash scripts/config-product.sh "$TARGET_ENV"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Instalar dependencias de pruebas
+        run: pip install -r tests/requirements.txt
+
+      - name: Pruebas de invocacion
+        env:
+          API_BASE_URL: ${{ vars.API_BASE_URL }}
+          EXPECTED_ENV: ${{ inputs.environment }}
+          EXPECTED_REVISION: ${{ steps.calc.outputs.target }}
+        run: |
+          mkdir -p evidence
+          pytest tests -v -s --junitxml="evidence/test-rollback-${TARGET_ENV}.xml"
+
+      - name: Validar que responde la version anterior
+        id: validar
+        env:
+          API_BASE_URL: ${{ vars.API_BASE_URL }}
+          CURRENT: ${{ steps.calc.outputs.current }}
+          TARGET: ${{ steps.calc.outputs.target }}
+        run: |
+          mkdir -p evidence
+          OUT="evidence/rollback-${TARGET_ENV}-response.txt"
+          curl -sS -D evidence/headers.tmp -o evidence/body.tmp -H "x-api-key: $API_KEY" "${API_BASE_URL%/}/poc/v1"
+          REV_HDR=$(grep -i '^x-revision:' evidence/headers.tmp | cut -d: -f2- | tr -d ' \r')
+          SHA_HDR=$(grep -i '^x-build-sha:' evidence/headers.tmp | cut -d: -f2- | tr -d ' \r')
+          VERSION=$(jq -r '.version // empty' evidence/body.tmp)
+          ENV_BODY=$(jq -r '.environment // empty' evidence/body.tmp)
+
+          {
+            echo "ambiente       : $TARGET_ENV ($ENV_BODY)"
+            echo "revision previa: $CURRENT"
+            echo "X-Revision     : $REV_HDR (esperada $TARGET)"
+            echo "X-Build-SHA    : $SHA_HDR"
+            echo "version        : $VERSION"
+          } | tee "$OUT"
+          rm -f evidence/headers.tmp evidence/body.tmp
+
+          if [ "$REV_HDR" != "$TARGET" ]; then
+            echo "::error::El servicio responde con la revision '$REV_HDR', se esperaba la $TARGET"
+            exit 1
+          fi
+          echo "VALIDACION OK: $TARGET_ENV responde con la revision anterior $TARGET (antes $CURRENT)"
+          echo "build_sha=$SHA_HDR" >> "$GITHUB_OUTPUT"
+
+      - name: Trazabilidad (comentario en el commit)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT: ${{ steps.calc.outputs.current }}
+          TARGET: ${{ steps.calc.outputs.target }}
+          BUILD_SHA: ${{ steps.validar.outputs.build_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # El commit de la revision destino es el que el build inyecto en X-Build-SHA.
+          if [[ "$BUILD_SHA" =~ ^[0-9a-f]{40}$ ]] && gh api "repos/$GITHUB_REPOSITORY/commits/$BUILD_SHA" > /dev/null 2>&1; then
+            COMMIT="$BUILD_SHA"; ORIGEN="commit de la revision $TARGET (X-Build-SHA)"
+          else
+            COMMIT="$GITHUB_SHA"; ORIGEN="commit actual del workflow (no se pudo deducir el de la revision $TARGET)"
+          fi
+
+          BODY=$(printf '%s\n' \
+            "**Rollback en ${TARGET_ENV^^}** :rewind:" \
+            "" \
+            "- Ambiente: \`$TARGET_ENV\`" \
+            "- Proxy: \`$PROXY_NAME\`" \
+            "- Revision: \`$CURRENT\` -> \`$TARGET\`" \
+            "- Validado: el servicio responde con X-Revision \`$TARGET\`" \
+            "- Run: $RUN_URL" \
+            "- Este comentario se publica en el $ORIGEN")
+          gh api "repos/$GITHUB_REPOSITORY/commits/$COMMIT/comments" -f body="$BODY" > /dev/null
+
+          jq -n \
+            --arg environment "$TARGET_ENV" --arg proxy "$PROXY_NAME" \
+            --argjson from "$CURRENT" --argjson to "$TARGET" \
+            --arg commit "$COMMIT" --argjson run_id "$GITHUB_RUN_ID" \
+            --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{type: "rollback", environment: $environment, proxy: $proxy, from_revision: $from, to_revision: $to, commit: $commit, run_id: $run_id, rolled_back_at: $at}' \
+            > "evidence/rollback-${TARGET_ENV}.json"
+          cat "evidence/rollback-${TARGET_ENV}.json"
+
+          {
+            echo "| Campo | Valor |"
+            echo "|---|---|"
+            echo "| Revision previa | \`$CURRENT\` |"
+            echo "| Revision activa | \`$TARGET\` |"
+            echo "| Commit | \`$COMMIT\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publicar evidencias
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: evidencias-rollback-${{ inputs.environment }}
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 90

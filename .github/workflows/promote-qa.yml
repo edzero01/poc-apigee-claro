@@ -12,6 +12,10 @@ on:
         description: ID del run de "Deploy DEV" a promover (vacio = ultimo exitoso en develop)
         required: false
         default: ''
+      version_tag:
+        description: Version semantica a etiquetar en el commit de origen (formato vX.Y.Z, p. ej. v1.0.0)
+        required: true
+        type: string
 
 permissions:
   contents: write   # comentario de trazabilidad en el commit
@@ -31,6 +35,23 @@ jobs:
       revision: ${{ steps.verificar.outputs.revision }}
       bundle_sha256: ${{ steps.verificar.outputs.bundle_sha256 }}
     steps:
+      # Falla ANTES del gate de aprobacion si la version no sirve: no se aprueba
+      # ni se despliega algo que despues no se podria etiquetar.
+      - name: Validar version_tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_TAG: ${{ inputs.version_tag }}
+        run: |
+          if ! [[ "$VERSION_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::version_tag '$VERSION_TAG' no cumple el formato vX.Y.Z (p. ej. v1.0.0)"
+            exit 1
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION_TAG" > /dev/null 2>&1; then
+            echo "::error::El tag $VERSION_TAG ya existe en el repositorio; usa una version nueva"
+            exit 1
+          fi
+          echo "version_tag $VERSION_TAG valido y disponible"
+
       - name: Resolver el run de DEV a promover
         id: origen
         env:
@@ -111,6 +132,9 @@ jobs:
     name: deploy qa
     needs: preparar
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # push del tag y comentario en el commit
+      actions: read     # artefactos de otro run y aprobaciones
     environment:
       name: qa
       url: ${{ vars.API_BASE_URL }}/poc/v1
@@ -122,11 +146,14 @@ jobs:
       RELEASE_COMMIT: ${{ needs.preparar.outputs.commit }}
       BUNDLE_SHA256: ${{ needs.preparar.outputs.bundle_sha256 }}
       DEV_RUN_ID: ${{ needs.preparar.outputs.dev_run_id }}
+      VERSION_TAG: ${{ inputs.version_tag }}
     steps:
       # Scripts, config y pruebas de la misma version que se promueve.
+      # fetch-depth: 0 trae historia y tags (necesario para crear y validar el tag).
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.preparar.outputs.commit }}
+          fetch-depth: 0
 
       - name: Descargar release.json del run de DEV
         uses: actions/download-artifact@v8
@@ -174,6 +201,31 @@ jobs:
           mkdir -p evidence
           pytest tests -v -s --junitxml=evidence/test-qa.xml
 
+      - name: Tag semantico sobre el commit de origen
+        run: |
+          if ! [[ "$VERSION_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::version_tag '$VERSION_TAG' no cumple el formato vX.Y.Z"
+            exit 1
+          fi
+
+          # Commit de origen = el de release.json (el construido y probado en DEV), no el HEAD.
+          COMMIT=$(jq -r '.commit' release.json)
+          REV=$(jq -r '.revision' release.json)
+          [ "$COMMIT" = "$RELEASE_COMMIT" ] || { echo "::error::release.json ($COMMIT) no coincide con el commit promovido ($RELEASE_COMMIT)"; exit 1; }
+          git cat-file -e "${COMMIT}^{commit}" || { echo "::error::El commit $COMMIT no esta en el checkout"; exit 1; }
+
+          if git rev-parse -q --verify "refs/tags/$VERSION_TAG" > /dev/null \
+             || git ls-remote --exit-code --tags origin "refs/tags/$VERSION_TAG" > /dev/null; then
+            echo "::error::El tag $VERSION_TAG ya existe; no se sobrescribe. Usa una version nueva."
+            exit 1
+          fi
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$VERSION_TAG" "$COMMIT" -m "Release $VERSION_TAG - revision Apigee $REV"
+          git push origin "refs/tags/$VERSION_TAG"
+          echo "Tag $VERSION_TAG creado sobre $COMMIT (revision Apigee $REV)"
+
       - name: Trazabilidad (release.json y comentario en el commit)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -187,7 +239,8 @@ jobs:
             --argjson qa_run_id "$GITHUB_RUN_ID" \
             --argjson approvers "$APPROVERS" \
             --arg deployed_at "$DEPLOYED_AT" \
-            '. + {environment: "qa", qa_run_id: $qa_run_id, qa_approved_by: $approvers, qa_deployed_at: $deployed_at}' \
+            --arg version_tag "$VERSION_TAG" \
+            '. + {environment: "qa", version_tag: $version_tag, qa_run_id: $qa_run_id, qa_approved_by: $approvers, qa_deployed_at: $deployed_at}' \
             release.json > release.tmp && mv release.tmp release.json
           mkdir -p evidence
           cp release.json evidence/
@@ -196,6 +249,7 @@ jobs:
           BODY=$(printf '%s\n' \
             "**Promocion QA OK** :rocket:" \
             "" \
+            "- Tag: [\`$VERSION_TAG\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$VERSION_TAG)" \
             "- Run QA: $RUN_URL" \
             "- Run DEV de origen: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$DEV_RUN_ID" \
             "- Aprobado por: $(jq -r 'join(", ")' <<<"$APPROVERS")" \
@@ -208,6 +262,7 @@ jobs:
             echo "### Promocion QA"
             echo "| Campo | Valor |"
             echo "|---|---|"
+            echo "| Tag | \`$VERSION_TAG\` |"
             echo "| Commit | \`$RELEASE_COMMIT\` |"
             echo "| Revision | \`$REVISION\` |"
             echo "| Bundle sha256 | \`$BUNDLE_SHA256\` |"

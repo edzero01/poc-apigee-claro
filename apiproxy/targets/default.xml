@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <TargetEndpoint name="default">
-    <Description>Backend resuelto por el target server poc-backend (host distinto por ambiente)</Description>
+    <Description>Backend resuelto por el target server poc-api-backend (host distinto por ambiente)</Description>
     <PreFlow name="PreFlow">
         <Request>
             <Step>
@@ -23,7 +23,7 @@
     </PostFlow>
     <HTTPTargetConnection>
         <LoadBalancer>
-            <Server name="poc-backend"/>
+            <Server name="poc-api-backend"/>
         </LoadBalancer>
         <Path>/get</Path>
     </HTTPTargetConnection>

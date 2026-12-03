@@ -34,16 +34,40 @@ if [ "$APIGEE_ENV" != "$ENV_NAME" ]; then
 fi
 
 COMMON=(-o "$APIGEE_ORG" -t "$APIGEE_TOKEN" --disable-check --no-warnings)
+API="https://apigee.googleapis.com/v1/organizations/${APIGEE_ORG}/environments/${APIGEE_ENV}"
+AUTH=(-H "Authorization: Bearer $APIGEE_TOKEN")
+
+# Marca de propiedad: el pipeline SOLO modifica recursos que el mismo creo.
+# La org es compartida; si un nombre ya existe y no tiene esta marca, se falla
+# en lugar de sobrescribir configuracion ajena.
+OWNER_MARK="managed-by:poc-api-cicd"
 
 echo "==> [$APIGEE_ENV] Target server $TS_NAME -> $TS_HOST:$TS_PORT (TLS)"
-if ! apigeecli targetservers create -n "$TS_NAME" -s "$TS_HOST" -p "$TS_PORT" --tls true -e "$APIGEE_ENV" "${COMMON[@]}"; then
-  echo "    ya existe; actualizando"
-  apigeecli targetservers update -n "$TS_NAME" -s "$TS_HOST" -p "$TS_PORT" --tls true -e "$APIGEE_ENV" "${COMMON[@]}"
+if apigeecli targetservers create -n "$TS_NAME" -s "$TS_HOST" -p "$TS_PORT" --tls true -d "$OWNER_MARK" -e "$APIGEE_ENV" "${COMMON[@]}" >/dev/null 2>&1; then
+  echo "    creado"
+else
+  TS_DESC=$(curl -sf "${AUTH[@]}" "${API}/targetservers/${TS_NAME}" | jq -r '.description // empty') \
+    || { echo "::error::No se pudo crear ni leer el target server $TS_NAME" >&2; exit 1; }
+  if [ "$TS_DESC" != "$OWNER_MARK" ]; then
+    echo "::error::El target server $TS_NAME ya existe y no lo administra este pipeline (description='$TS_DESC'). No se modifica." >&2
+    exit 1
+  fi
+  echo "    ya existe (administrado por este pipeline); actualizando"
+  apigeecli targetservers update -n "$TS_NAME" -s "$TS_HOST" -p "$TS_PORT" --tls true -d "$OWNER_MARK" -e "$APIGEE_ENV" "${COMMON[@]}" >/dev/null
 fi
 
 echo "==> [$APIGEE_ENV] KVM $KVM_NAME"
-apigeecli kvms create -n "$KVM_NAME" -e "$APIGEE_ENV" "${COMMON[@]}" \
-  || echo "    el KVM ya existe; se reutiliza"
+if apigeecli kvms create -n "$KVM_NAME" -e "$APIGEE_ENV" "${COMMON[@]}" >/dev/null 2>&1; then
+  apigeecli kvms entries create -m "$KVM_NAME" -k managed-by -l "$OWNER_MARK" -e "$APIGEE_ENV" "${COMMON[@]}" >/dev/null
+  echo "    creado"
+else
+  KVM_OWNER=$(curl -sf "${AUTH[@]}" "${API}/keyvaluemaps/${KVM_NAME}/entries/managed-by" | jq -r '.value // empty' || true)
+  if [ "$KVM_OWNER" != "$OWNER_MARK" ]; then
+    echo "::error::El KVM $KVM_NAME ya existe y no lo administra este pipeline (sin entrada managed-by). No se modifica." >&2
+    exit 1
+  fi
+  echo "    ya existe (administrado por este pipeline); se reutiliza"
+fi
 
 # Las respuestas de estos dos comandos contienen el valor del secreto:
 # su salida (stdout y stderr) se descarta SIEMPRE.

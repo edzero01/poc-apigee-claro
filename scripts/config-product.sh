@@ -33,6 +33,19 @@ echo "==> [$APIGEE_ENV] API product $PRODUCT (proxy $PROXY_NAME)"
 apigeecli products create -n "$PRODUCT" -m "$PRODUCT_DISPLAY" -e "$APIGEE_ENV" -p "$PROXY_NAME" -f auto "${COMMON[@]}" >/dev/null 2>&1 \
   || echo "    ya existe; se reutiliza"
 
+# Un producto preexistente con el mismo nombre puede pertenecer a otro proxy/ambiente:
+# no se modifica, se falla con un mensaje claro.
+PRODUCT_JSON=$(curl -sf -H "Authorization: Bearer $APIGEE_TOKEN" \
+  "https://apigee.googleapis.com/v1/organizations/${APIGEE_ORG}/apiproducts/${PRODUCT}")
+if ! jq -e --arg px "$PROXY_NAME" --arg env "$APIGEE_ENV" \
+     '(.proxies // [] | index($px)) != null and ((.environments // []) | (length == 0 or index($env) != null))' \
+     <<<"$PRODUCT_JSON" >/dev/null; then
+  echo "::error::El API product $PRODUCT existe pero no incluye el proxy $PROXY_NAME en $APIGEE_ENV" \
+       "(proxies=$(jq -c '.proxies' <<<"$PRODUCT_JSON"), envs=$(jq -c '.environments' <<<"$PRODUCT_JSON"))." \
+       "Usa otro nombre en $CONFIG." >&2
+  exit 1
+fi
+
 echo "==> Developer $EMAIL"
 apigeecli developers create -n "$EMAIL" -f PoC -s Claro -u "$DEV_USER" "${COMMON[@]}" >/dev/null 2>&1 \
   || echo "    ya existe; se reutiliza"
