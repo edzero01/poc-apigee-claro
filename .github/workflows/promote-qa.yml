@@ -168,7 +168,17 @@ jobs:
           TAG_TOKEN: ${{ secrets.TAG_TOKEN }}
         run: |
           [ -n "$TAG_TOKEN" ] || { echo "::error::Falta el secret TAG_TOKEN en el ambiente qa (PAT con Contents y Workflows: read/write)"; exit 1; }
-          echo "TAG_TOKEN presente"
+          echo "::add-mask::${TAG_TOKEN}"
+          BASIC=$(printf 'x-access-token:%s' "$TAG_TOKEN" | base64 -w0)
+          echo "::add-mask::${BASIC}"
+          # --dry-run negocia con git-receive-pack (exige escritura) pero no crea ningun ref.
+          if ! git -c "http.https://github.com/.extraheader=" \
+                   -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${BASIC}" \
+                   push --dry-run origin "HEAD:refs/tags/tag-token-check" 2>&1; then
+            echo "::error::TAG_TOKEN no tiene escritura en $GITHUB_REPOSITORY. Revisa el PAT: repo seleccionado y Contents: Read and write."
+            exit 1
+          fi
+          echo "TAG_TOKEN con permiso de escritura"
 
       - name: Autenticacion y herramientas Apigee
         uses: ./.github/actions/apigee-setup
