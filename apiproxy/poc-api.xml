@@ -1,15 +1,32 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <APIProxy name="poc-api">
     <DisplayName>poc-api</DisplayName>
-    <Description>PoC Claro CENAM - migracion Apigee OPDK a Apigee X con CI/CD en GitHub Actions</Description>
+    <Description>PoC Claro CENAM - API de clientes (Apigee X, CI/CD en GitHub Actions)</Description>
     <BasePaths>/poc/v1</BasePaths>
     <Policies>
+        <Policy>AM-CorrelationId</Policy>
+        <Policy>AM-CreateCustomerResponse</Policy>
+        <Policy>AM-FaultResponse</Policy>
+        <Policy>AM-GetCustomerResponse</Policy>
+        <Policy>AM-ListCustomersResponse</Policy>
+        <Policy>AM-SetBackendRequest</Policy>
+        <Policy>AM-SetCommonHeaders</Policy>
+        <Policy>AM-SetCustomer</Policy>
+        <Policy>AM-SetPagination</Policy>
+        <Policy>EV-CustomerId</Policy>
+        <Policy>EV-CustomerPayload</Policy>
+        <Policy>JTP-CustomerPayload</Policy>
+        <Policy>KVM-GetBackendKey</Policy>
+        <Policy>KVM-GetQuotaConfig</Policy>
+        <Policy>Q-Quota</Policy>
+        <Policy>RF-InternalError</Policy>
+        <Policy>RF-InvalidCustomer</Policy>
+        <Policy>RF-InvalidRequest</Policy>
+        <Policy>RF-NotFound</Policy>
+        <Policy>RF-PayloadTooLarge</Policy>
+        <Policy>RF-UnsupportedMediaType</Policy>
         <Policy>SA-SpikeArrest</Policy>
         <Policy>VA-VerifyAPIKey</Policy>
-        <Policy>Q-Quota</Policy>
-        <Policy>KVM-GetBackendKey</Policy>
-        <Policy>AM-SetBackendRequest</Policy>
-        <Policy>AM-SetResponse</Policy>
     </Policies>
     <ProxyEndpoints>
         <ProxyEndpoint>default</ProxyEndpoint>

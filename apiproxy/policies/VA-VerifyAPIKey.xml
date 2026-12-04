@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <VerifyAPIKey continueOnError="false" enabled="true" name="VA-VerifyAPIKey">
     <DisplayName>VA-VerifyAPIKey</DisplayName>
-    <APIKey ref="request.header.x-api-key"/>
+    <!-- Key ausente o invalida: 401, formateado por AM-FaultResponse -->
+    <APIKey ref="request.header.x-apikey"/>
 </VerifyAPIKey>

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<RaiseFault continueOnError="false" enabled="true" name="RF-UnsupportedMediaType">
+    <DisplayName>RF-UnsupportedMediaType</DisplayName>
+    <FaultResponse>
+        <Set>
+            <Payload contentType="application/json" variablePrefix="@" variableSuffix="#">{
+  "error": {
+    "status": 415,
+    "code": "UNSUPPORTED_MEDIA_TYPE",
+    "message": "Content-Type debe ser application/json",
+    "correlationId": "@correlation.id#"
+  }
+}</Payload>
+            <StatusCode>415</StatusCode>
+            <ReasonPhrase>Unsupported Media Type</ReasonPhrase>
+        </Set>
+    </FaultResponse>
+    <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
+</RaiseFault>

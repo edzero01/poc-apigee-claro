@@ -40,6 +40,54 @@ flowchart LR
     R -.-> PROD
 ```
 
+## API de clientes (`poc-api`)
+
+Basepath `/poc/v1`. El backend es un servicio *echo* (`/anything`), con un host distinto por ambiente a través del target server `poc-api-backend`. El proxy arma la respuesta y no expone la del backend.
+
+| Método | Path | Descripción | Respuesta |
+|---|---|---|---|
+| GET | `/customers` | Lista clientes (paginado: `page` 1-9999, `size` 1-50; por omisión 1 y 10) | 200 `{data[], pagination, meta}` |
+| GET | `/customers/{id}` | Obtiene cliente por id (`[A-Za-z0-9-]{1,36}`) | 200 `{data, meta}` |
+| POST | `/customers` | Crea cliente: JSON con `name` y `email` válidos | 201 `{data: {id, status, attributes}, meta}` |
+
+### Políticas obligatorias
+
+| # | Política | Tipo | Implementación |
+|---|---|---|---|
+| 1 | VerifyAPIKey | security | `VA-VerifyAPIKey`: API key en el header `x-apikey`. Si falta o es inválida responde 401. |
+| 2 | Quota + SpikeArrest | quota | `SA-SpikeArrest`: 10 ps. `Q-Quota`: límite por minuto por app (`client_id`), leído del KVM por `KVM-GetQuotaConfig` (dev 100, qa 500). Si se excede responde 429. |
+| 3 | JSONThreatProtection | threat | `RF-PayloadTooLarge`: `Content-Length` obligatorio y ≤ 2048 bytes (413). `JTP-CustomerPayload`: JSON bien formado y acotado (profundidad 3, 15 campos, strings ≤ 256). `EV-CustomerPayload` + `RF-InvalidCustomer`: `name` y `email` obligatorios (400). `RF-UnsupportedMediaType`: solo `application/json` (415). |
+| 4 | AssignMessage | transform | `AM-CorrelationId`: primer paso del PreFlow, genera un UUID (`createUuid()`). `AM-SetBackendRequest` lo inyecta en el header `x-correlation-id` hacia el backend, y `AM-SetCommonHeaders` en toda respuesta, exitosa o de error. |
+| 5 | RaiseFault | fault | `RF-NotFound`: recurso o método inexistente (404). `RF-InternalError`: cualquier error del backend (500), sin exponer su respuesta. Más los 400/413/415 de validación. `AM-FaultResponse`, en el `DefaultFaultRule`, aplica el mismo formato a los errores de las demás políticas (401, 429). |
+
+Toda respuesta lleva `X-Build-SHA`, `X-Revision`, `X-Environment`, `x-correlation-id`, `X-RateLimit-Limit` y `X-RateLimit-Remaining`. Los errores tienen un formato único:
+
+```json
+{ "error": { "status": 404, "code": "NOT_FOUND", "message": "...", "correlationId": "6f1c..." } }
+```
+
+Orden de ejecución:
+
+```text
+PreFlow   AM-CorrelationId → SA-SpikeArrest → VA-VerifyAPIKey → KVM-GetQuotaConfig → Q-Quota
+Flows     listCustomers | getCustomer | createCustomer (415 → 413 → JTP → EV → 400) | notFound (404)
+Target    KVM-GetBackendKey → AM-SetBackendRequest (x-correlation-id) → backend /anything → RF-InternalError si status ≥ 400
+Response  AM-*Response del flow → AM-SetCommonHeaders
+Fault     AM-FaultResponse (si no es RaiseFault) → AM-SetCommonHeaders
+```
+
+El límite de la cuota es configuración, no código. Se define en `config/<env>/env.json` → `kvm.entries.quota-limit`. `scripts/config-env.sh` lo escribe en el KVM `poc-api-config` en cada deploy, y la prueba `test_quota_desde_kvm` lo verifica con `X-RateLimit-Limit`. Para cambiarlo basta un PR sobre ese archivo: no hay que tocar el proxy.
+
+Ejemplo (PowerShell):
+
+```powershell
+$h = @{ 'x-apikey' = $env:API_KEY }
+Invoke-RestMethod "$env:API_BASE_URL/poc/v1/customers?page=1&size=5" -Headers $h
+Invoke-RestMethod "$env:API_BASE_URL/poc/v1/customers/CUS-0001" -Headers $h
+Invoke-RestMethod "$env:API_BASE_URL/poc/v1/customers" -Method Post -Headers $h `
+  -ContentType 'application/json' -Body '{"name":"Cliente PoC","email":"cliente@example.com"}'
+```
+
 ## Prerrequisitos
 
 ### Apigee X
@@ -184,13 +232,13 @@ Las 11 capacidades del documento de lineamientos de la PoC. **(C)** marca las ca
 | 1 (C) | Control de versiones del API proxy y sus configuraciones | `apiproxy/`, `config/<env>/env.json`, `.gitignore`, `.gitattributes`; ramas `develop`, `qa` y `main` protegidas por ruleset; tags `vX.Y.Z` | `ci.yml` → `flujo de ramas`. `deploy-qa.yml` → `deploy qa` → *Tag semantico sobre el commit de qa*. |
 | 2 | Validación automática del artefacto antes del despliegue | `.github/workflows/ci.yml`, `schemas/env.schema.json` | `ci.yml` → `validar`: *apigeelint*, *xmllint*, *JSON Schema*, *gitleaks*, *Build del bundle*. Cualquier error bloquea el PR y el pipeline. |
 | 3 (C) | Despliegue automatizado en DEV | `.github/workflows/deploy-dev.yml`, `.github/actions/apigee-setup/action.yml`, `scripts/config-env.sh` | `deploy-dev.yml` (merge a `develop`) → `ci` → `deploy dev`: *Importar y desplegar el bundle* |
-| 4 | Prueba de invocación del API desplegado | `tests/test_invoke.py`, `tests/requirements.txt`, `scripts/config-product.sh` | *Pruebas de invocacion* en `deploy dev`, `deploy qa`, `deploy prod` y `rollback`. Verifica 200, payload, headers y revisión, más un caso 401 sin API key. |
+| 4 | Prueba de invocación del API desplegado | `tests/test_invoke.py`, `tests/requirements.txt`, `scripts/config-product.sh` | *Pruebas de invocacion* en `deploy dev`, `deploy qa`, `deploy prod` y `rollback`. Cubre las 3 operaciones, la paginación, la validación del payload (400/413/415), el 404, el 401 sin key o con key inválida, la cuota leída del KVM, el formato de error y los headers de trazabilidad. |
 | 5 (C) | Promoción controlada del mismo artefacto DEV → QA | `.github/workflows/deploy-qa.yml` | `preparar`: verifica que el contenido de `qa` sea igual al de `develop`, el sha256 y `release.json` del Deploy DEV. `deploy qa`: gate del environment `qa`; *Desplegar en QA la misma revision probada en DEV*, sin reempaquetar. Continúa hacia prod en `deploy-prod.yml`. |
-| 6 | Parametrización diferenciada por ambiente | `config/dev/env.json`, `config/qa/env.json`, `config/prod/env.json`, `apiproxy/targets/default.xml` (target server por nombre) | Variables y secrets por environment (`API_BASE_URL`, `BACKEND_APIKEY`). `scripts/config-env.sh`: target server y KVM de cada ambiente. |
-| 7 | Gestión de proxy, policies, KVM, target server y API product | `apiproxy/` (6 policies: SpikeArrest, VerifyAPIKey, Quota, KVM, 2 AssignMessage), `scripts/config-env.sh`, `scripts/config-product.sh` | *Configurar ambiente (target server y KVM)*, *Importar y desplegar*, *Configurar producto, developer y app* |
+| 6 | Parametrización diferenciada por ambiente | `config/dev/env.json`, `config/qa/env.json`, `config/prod/env.json`, `apiproxy/targets/default.xml` (target server por nombre) | Variables y secrets por environment (`API_BASE_URL`, `BACKEND_APIKEY`). `scripts/config-env.sh`: target server (backend distinto por ambiente) y KVM de cada ambiente, incluida `quota-limit` (dev 100, qa 500). |
+| 7 | Gestión de proxy, policies, KVM, target server y API product | `apiproxy/` (3 operaciones y 23 policies: VerifyAPIKey, SpikeArrest, Quota, KVM x2, JSONThreatProtection, ExtractVariables x2, AssignMessage x9, RaiseFault x6; ver [API de clientes](#api-de-clientes-poc-api)), `scripts/config-env.sh`, `scripts/config-product.sh` | *Configurar ambiente (target server y KVM)*, *Importar y desplegar*, *Configurar producto, developer y app* |
 | 8 (C) | Manejo seguro de credenciales | `.github/actions/apigee-setup/action.yml`, `scripts/*.sh`, `apiproxy/policies/KVM-GetBackendKey.xml`, `.gitignore` | GitHub Secrets por environment, KVM encriptado (`private.*`), `::add-mask::`, salidas descartadas, gitleaks en CI. Ver [Seguridad](#seguridad). |
-| 9 | Trazabilidad commit → workflow → revisión | `apiproxy/policies/AM-SetResponse.xml` (`X-Build-SHA`, `X-Revision`), `release.json` | *Trazabilidad* en cada deploy y en el rollback: comentario en el commit y en el PR con run, revisión, versión y sha256. Artefactos `release`, `release-qa` y `evidencias-prod`. Deployments del environment. Tag anotado con revisión y build. |
-| 10 (C) | Rollback a una revisión anterior y validación | `.github/workflows/rollback.yml` | `validar rama` → `rollback`: *Calcular revision destino* (N-1), *Redesplegar revision destino*, *Pruebas de invocacion*, *Validar que responde la revision destino* (`X-Revision` y `X-Build-SHA`) |
+| 9 | Trazabilidad commit → workflow → revisión | `apiproxy/policies/AM-SetCommonHeaders.xml` (`X-Build-SHA`, `X-Revision`, `x-correlation-id`), `release.json` | *Trazabilidad* en cada deploy y en el rollback: comentario en el commit y en el PR con run, revisión, versión y sha256. Artefactos `release`, `release-qa` y `evidencias-prod`. Deployments del environment. Tag anotado con revisión y build. |
+| 10 (C) | Rollback a una revisión anterior y validación | `.github/workflows/rollback.yml` | `validar rama` → `rollback`: *Calcular revision destino* (N-1), *Redesplegar revision destino*, *Validar que responde la revision destino* (`X-Revision` y `X-Build-SHA`), *Pruebas de invocacion* con las pruebas del commit que generó esa revisión, para validar cada revisión contra su propio contrato |
 | 11 | Entrega de logs y evidencias | `.github/workflows/*.yml` (steps *Publicar evidencias*) | Artefactos `evidencias-dev`, `evidencias-qa`, `evidencias-prod` y `evidencias-rollback-<env>` (JUnit XML, respuestas, JSON), con retención de 90 días. Resumen de cada run en `GITHUB_STEP_SUMMARY`. |
 
 ## Seguridad
@@ -243,11 +291,11 @@ Los secretos **nunca están en el código ni aparecen en los logs**. Lo garantiz
 │       └── rollback.yml              # Rollback / roll-forward con validación
 ├── apiproxy/                         # API proxy poc-api (basepath /poc/v1)
 │   ├── poc-api.xml
-│   ├── policies/                     # SpikeArrest, VerifyAPIKey, Quota, KVM, AssignMessage x2
-│   ├── proxies/default.xml
+│   ├── policies/                     # 23 policies (ver API de clientes)
+│   ├── proxies/default.xml           # Flows de /customers, notFound y DefaultFaultRule
 │   └── targets/default.xml           # LoadBalancer -> target server poc-api-backend
 ├── config/
-│   ├── dev/env.json                  # Target server, KVM, product y app de DEV
+│   ├── dev/env.json                  # Target server, KVM (incl. quota-limit), product y app de DEV
 │   ├── qa/env.json                   # Ídem para QA
 │   └── prod/env.json                 # Ídem para PROD (preparado)
 ├── schemas/env.schema.json           # JSON Schema de config/<env>/env.json
@@ -257,7 +305,7 @@ Los secretos **nunca están en el código ni aparecen en los logs**. Lo garantiz
 │   └── next-version.sh               # Siguiente vX.Y.Z según major|minor|patch
 ├── tests/
 │   ├── requirements.txt
-│   └── test_invoke.py                # Pruebas de invocación (pytest)
+│   └── test_invoke.py                # Pruebas de la API de clientes (pytest)
 ├── .gitattributes                    # LF en scripts/YAML/XML/JSON
 └── .gitignore
 ```

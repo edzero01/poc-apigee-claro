@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<AssignMessage continueOnError="false" enabled="true" name="AM-SetCustomer">
+    <DisplayName>AM-SetCustomer</DisplayName>
+    <!-- Id del cliente nuevo y payload ya validado, para la respuesta 201 -->
+    <AssignVariable>
+        <Name>customer.id</Name>
+        <Template>CUS-{createUuid()}</Template>
+    </AssignVariable>
+    <AssignVariable>
+        <Name>customer.payload</Name>
+        <Ref>request.content</Ref>
+    </AssignVariable>
+    <IgnoreUnresolvedVariables>false</IgnoreUnresolvedVariables>
+</AssignMessage>

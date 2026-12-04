@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<RaiseFault continueOnError="false" enabled="true" name="RF-InternalError">
+    <DisplayName>RF-InternalError</DisplayName>
+    <FaultResponse>
+        <Set>
+            <Payload contentType="application/json" variablePrefix="@" variableSuffix="#">{
+  "error": {
+    "status": 500,
+    "code": "INTERNAL_ERROR",
+    "message": "Error interno al procesar la solicitud",
+    "correlationId": "@correlation.id#"
+  }
+}</Payload>
+            <StatusCode>500</StatusCode>
+            <ReasonPhrase>Internal Server Error</ReasonPhrase>
+        </Set>
+    </FaultResponse>
+    <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
+</RaiseFault>

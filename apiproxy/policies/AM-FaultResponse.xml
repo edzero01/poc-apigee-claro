@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<AssignMessage continueOnError="false" enabled="true" name="AM-FaultResponse">
+    <DisplayName>AM-FaultResponse</DisplayName>
+    <!-- Errores de politicas (401 VerifyAPIKey, 429 SpikeArrest/Quota, 5xx de conexion)
+         con el mismo formato que los RaiseFault. No expone error.message (puede
+         incluir el client_id). -->
+    <Set>
+        <Payload contentType="application/json" variablePrefix="@" variableSuffix="#">{
+  "error": {
+    "status": @error.status.code#,
+    "code": "@fault.name#",
+    "message": "La solicitud fue rechazada por el gateway",
+    "correlationId": "@correlation.id#"
+  }
+}</Payload>
+    </Set>
+    <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
+</AssignMessage>

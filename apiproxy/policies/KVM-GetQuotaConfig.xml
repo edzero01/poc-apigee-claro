@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<KeyValueMapOperations continueOnError="false" enabled="true" name="KVM-GetQuotaConfig" mapIdentifier="poc-api-config">
+    <DisplayName>KVM-GetQuotaConfig</DisplayName>
+    <!-- Limite de cuota por ambiente (config/<env>/env.json -> kvm.entries.quota-limit) -->
+    <Scope>environment</Scope>
+    <ExpiryTimeInSecs>60</ExpiryTimeInSecs>
+    <Get assignTo="private.quota.limit">
+        <Key>
+            <Parameter>quota-limit</Parameter>
+        </Key>
+    </Get>
+</KeyValueMapOperations>

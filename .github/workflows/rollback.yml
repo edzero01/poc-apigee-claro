@@ -132,6 +132,62 @@ jobs:
       - name: Configurar producto, developer y app
         run: bash scripts/config-product.sh "$TARGET_ENV"
 
+      # Validacion independiente del contrato de la API: toda revision responde con
+      # X-Revision y X-Build-SHA en el basepath. Se envian los dos nombres de header de
+      # la API key (x-apikey actual, x-api-key de revisiones anteriores a la API de clientes).
+      - name: Validar que responde la revision destino
+        id: validar
+        env:
+          API_BASE_URL: ${{ vars.API_BASE_URL }}
+          CURRENT: ${{ steps.calc.outputs.current }}
+          TARGET: ${{ steps.calc.outputs.target }}
+          ACTION: ${{ steps.calc.outputs.action }}
+        run: |
+          mkdir -p evidence
+          OUT="evidence/rollback-${TARGET_ENV}-response.txt"
+          REV_HDR=""
+          for i in $(seq 1 9); do
+            HTTP=$(curl -sS -D evidence/headers.tmp -o /dev/null -w '%{http_code}' \
+              -H "x-apikey: $API_KEY" -H "x-api-key: $API_KEY" "${API_BASE_URL%/}/poc/v1")
+            REV_HDR=$(grep -i '^x-revision:' evidence/headers.tmp | cut -d: -f2- | tr -d ' \r')
+            [ "$REV_HDR" = "$TARGET" ] && break
+            echo "intento $i: HTTP $HTTP, X-Revision '$REV_HDR'; reintentando..."
+            sleep 10
+          done
+          SHA_HDR=$(grep -i '^x-build-sha:' evidence/headers.tmp | cut -d: -f2- | tr -d ' \r')
+          ENV_HDR=$(grep -i '^x-environment:' evidence/headers.tmp | cut -d: -f2- | tr -d ' \r')
+          rm -f evidence/headers.tmp
+
+          {
+            echo "ambiente       : $TARGET_ENV ($ENV_HDR)"
+            echo "revision previa: $CURRENT"
+            echo "X-Revision     : $REV_HDR (esperada $TARGET)"
+            echo "X-Build-SHA    : $SHA_HDR"
+            echo "HTTP ${API_BASE_URL%/}/poc/v1: $HTTP"
+          } | tee "$OUT"
+
+          if [ "$REV_HDR" != "$TARGET" ]; then
+            echo "::error::El servicio responde con la revision '$REV_HDR', se esperaba la $TARGET"
+            exit 1
+          fi
+          if [ "$ACTION" = "Roll-forward" ]; then QUE="posterior"; else QUE="anterior"; fi
+          echo "VALIDACION OK ($ACTION): $TARGET_ENV responde con la revision $QUE $TARGET (antes $CURRENT)"
+          echo "build_sha=$SHA_HDR" >> "$GITHUB_OUTPUT"
+
+      # Cada revision se prueba con SU contrato: las pruebas se toman del commit que la
+      # genero (X-Build-SHA), no de la rama actual, que puede tener una API mas nueva.
+      - name: Pruebas del commit de la revision destino
+        env:
+          BUILD_SHA: ${{ steps.validar.outputs.build_sha }}
+        run: |
+          if [[ "$BUILD_SHA" =~ ^[0-9a-f]{40}$ ]] && git fetch -q --depth 1 origin "$BUILD_SHA"; then
+            git checkout FETCH_HEAD -- tests
+            echo "Pruebas tomadas del commit $BUILD_SHA"
+          else
+            echo "::error::No se pudo obtener el commit de la revision destino ('$BUILD_SHA')"
+            exit 1
+          fi
+
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -144,43 +200,10 @@ jobs:
           API_BASE_URL: ${{ vars.API_BASE_URL }}
           EXPECTED_ENV: ${{ inputs.environment }}
           EXPECTED_REVISION: ${{ steps.calc.outputs.target }}
+          EXPECTED_SHA: ${{ steps.validar.outputs.build_sha }}
         run: |
           mkdir -p evidence
           pytest tests -v -s --junitxml="evidence/test-rollback-${TARGET_ENV}.xml"
-
-      - name: Validar que responde la revision destino
-        id: validar
-        env:
-          API_BASE_URL: ${{ vars.API_BASE_URL }}
-          CURRENT: ${{ steps.calc.outputs.current }}
-          TARGET: ${{ steps.calc.outputs.target }}
-          ACTION: ${{ steps.calc.outputs.action }}
-        run: |
-          mkdir -p evidence
-          OUT="evidence/rollback-${TARGET_ENV}-response.txt"
-          curl -sS -D evidence/headers.tmp -o evidence/body.tmp -H "x-api-key: $API_KEY" "${API_BASE_URL%/}/poc/v1"
-          REV_HDR=$(grep -i '^x-revision:' evidence/headers.tmp | cut -d: -f2- | tr -d ' \r')
-          SHA_HDR=$(grep -i '^x-build-sha:' evidence/headers.tmp | cut -d: -f2- | tr -d ' \r')
-          VERSION=$(jq -r '.version // empty' evidence/body.tmp)
-          ENV_BODY=$(jq -r '.environment // empty' evidence/body.tmp)
-
-          {
-            echo "ambiente       : $TARGET_ENV ($ENV_BODY)"
-            echo "revision previa: $CURRENT"
-            echo "X-Revision     : $REV_HDR (esperada $TARGET)"
-            echo "X-Build-SHA    : $SHA_HDR"
-            echo "version        : $VERSION"
-          } | tee "$OUT"
-          rm -f evidence/headers.tmp evidence/body.tmp
-
-          if [ "$REV_HDR" != "$TARGET" ]; then
-            echo "::error::El servicio responde con la revision '$REV_HDR', se esperaba la $TARGET"
-            exit 1
-          fi
-          if [ "$ACTION" = "Roll-forward" ]; then QUE="posterior"; else QUE="anterior"; fi
-          echo "VALIDACION OK ($ACTION): $TARGET_ENV responde con la revision $QUE $TARGET (antes $CURRENT)"
-          echo "build_sha=$SHA_HDR" >> "$GITHUB_OUTPUT"
-
       - name: Trazabilidad (comentario en el commit)
         env:
           GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<ExtractVariables continueOnError="false" enabled="true" name="EV-CustomerId">
+    <DisplayName>EV-CustomerId</DisplayName>
+    <URIPath>
+        <Pattern ignoreCase="false">/customers/{id}</Pattern>
+    </URIPath>
+    <VariablePrefix>customer</VariablePrefix>
+    <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
+</ExtractVariables>

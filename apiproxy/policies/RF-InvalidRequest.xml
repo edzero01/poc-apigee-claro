@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<RaiseFault continueOnError="false" enabled="true" name="RF-InvalidRequest">
+    <DisplayName>RF-InvalidRequest</DisplayName>
+    <FaultResponse>
+        <Set>
+            <Payload contentType="application/json" variablePrefix="@" variableSuffix="#">{
+  "error": {
+    "status": 400,
+    "code": "INVALID_REQUEST",
+    "message": "Parametros invalidos: page 1-9999, size 1-50, id alfanumerico (max 36)",
+    "correlationId": "@correlation.id#"
+  }
+}</Payload>
+            <StatusCode>400</StatusCode>
+            <ReasonPhrase>Bad Request</ReasonPhrase>
+        </Set>
+    </FaultResponse>
+    <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
+</RaiseFault>

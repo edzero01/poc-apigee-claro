@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<AssignMessage continueOnError="false" enabled="true" name="AM-CorrelationId">
+    <DisplayName>AM-CorrelationId</DisplayName>
+    <!-- Primer paso del PreFlow: genera el id de la peticion. Viaja como header
+         x-correlation-id al backend (AM-SetBackendRequest) y al cliente en toda
+         respuesta, incluso 401/429 (AM-SetCommonHeaders). -->
+    <AssignVariable>
+        <Name>correlation.id</Name>
+        <Template>{createUuid()}</Template>
+    </AssignVariable>
+    <IgnoreUnresolvedVariables>false</IgnoreUnresolvedVariables>
+</AssignMessage>

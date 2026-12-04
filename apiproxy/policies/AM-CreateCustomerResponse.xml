@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<AssignMessage continueOnError="false" enabled="true" name="AM-CreateCustomerResponse">
+    <DisplayName>AM-CreateCustomerResponse</DisplayName>
+    <!-- El cuerpo del backend (echo) no se expone: se arma el contrato de la API.
+         __BUILD_SHA__ lo reemplaza el pipeline (sed) con el SHA del commit. -->
+    <Set>
+        <StatusCode>201</StatusCode>
+        <Payload contentType="application/json" variablePrefix="@" variableSuffix="#">{
+    "data": { "id": "@customer.id#", "status": "created", "attributes": @customer.payload# },
+    "meta": {
+      "api": "poc-api",
+      "version": "1.0.0",
+      "environment": "@environment.name#",
+      "revision": "@apiproxy.revision#",
+      "build": "__BUILD_SHA__",
+      "backend": "@target.host#",
+      "correlationId": "@correlation.id#"
+    }
+}</Payload>
+    </Set>
+    <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
+</AssignMessage>
