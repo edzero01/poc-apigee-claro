@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<JSONThreatProtection continueOnError="true" enabled="true" name="JTP-CustomerPayload">
+    <DisplayName>JTP-CustomerPayload</DisplayName>
+    <!-- Estructura: JSON bien formado y acotado. El tamano (<= 2KB) lo controla
+         RF-PayloadTooLarge. continueOnError: el fallo lo responde RF-InvalidCustomer
+         con 400 (por defecto esta politica responde 500). -->
+    <Source>request</Source>
+    <ContainerDepth>3</ContainerDepth>
+    <ObjectEntryCount>15</ObjectEntryCount>
+    <ObjectEntryNameLength>50</ObjectEntryNameLength>
+    <ArrayElementCount>10</ArrayElementCount>
+    <StringValueLength>256</StringValueLength>
+</JSONThreatProtection>

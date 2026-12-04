@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<ExtractVariables continueOnError="true" enabled="true" name="EV-CustomerPayload">
+    <DisplayName>EV-CustomerPayload</DisplayName>
+    <!-- Campos obligatorios del cliente; si faltan, RF-InvalidCustomer responde 400 -->
+    <Source clearPayload="false">request</Source>
+    <JSONPayload>
+        <Variable name="name" type="string">
+            <JSONPath>$.name</JSONPath>
+        </Variable>
+        <Variable name="email" type="string">
+            <JSONPath>$.email</JSONPath>
+        </Variable>
+    </JSONPayload>
+    <VariablePrefix>customer</VariablePrefix>
+    <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
+</ExtractVariables>

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Configura un ambiente de Apigee X a partir de config/<env>/env.json:
 #   - target server (crea o actualiza)
-#   - KVM de ambiente y su entrada secreta
+#   - KVM de ambiente, su entrada secreta y sus entradas de configuracion (kvm.entries)
 #
 # Uso:      bash scripts/config-env.sh <dev|qa|prod>
 # Requiere: APIGEE_ORG, APIGEE_TOKEN, BACKEND_APIKEY; apigeecli y jq en el PATH.
@@ -77,5 +77,20 @@ if ! apigeecli kvms entries create -m "$KVM_NAME" -k "$KVM_KEY" -l "$BACKEND_API
   echo "No se pudo crear la entrada $KVM_KEY en el KVM $KVM_NAME" >&2
   exit 1
 fi
+
+# Entradas NO secretas (p. ej. quota-limit, que lee la politica KVM-GetQuotaConfig).
+# Se reemplazan en cada ejecucion para que el KVM refleje siempre config/<env>/env.json.
+while IFS=$'	' read -r KEY VALUE; do
+  [ -n "$KEY" ] || continue
+  if [ "$KEY" = "$KVM_KEY" ] || [ "$KEY" = "managed-by" ]; then
+    echo "::error::La entrada $KEY de kvm.entries esta reservada" >&2; exit 1
+  fi
+  echo "==> [$APIGEE_ENV] Entrada $KEY=$VALUE en $KVM_NAME"
+  apigeecli kvms entries delete -m "$KVM_NAME" -k "$KEY" -e "$APIGEE_ENV" "${COMMON[@]}" >/dev/null 2>&1 || true
+  if ! apigeecli kvms entries create -m "$KVM_NAME" -k "$KEY" -l "$VALUE" -e "$APIGEE_ENV" "${COMMON[@]}" >/dev/null 2>&1; then
+    echo "No se pudo crear la entrada $KEY en el KVM $KVM_NAME" >&2
+    exit 1
+  fi
+done < <(jq -r '.kvm.entries // {} | to_entries[] | [.key, .value] | @tsv' "$CONFIG")
 
 echo "==> [$APIGEE_ENV] Configuracion de ambiente completa"

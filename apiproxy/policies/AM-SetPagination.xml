@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<AssignMessage continueOnError="false" enabled="true" name="AM-SetPagination">
+    <DisplayName>AM-SetPagination</DisplayName>
+    <!-- Valores por omision: page=1, size=10 (Value aplica si Ref no existe) -->
+    <AssignVariable>
+        <Name>pagination.page</Name>
+        <Ref>request.queryparam.page</Ref>
+        <Value>1</Value>
+    </AssignVariable>
+    <AssignVariable>
+        <Name>pagination.size</Name>
+        <Ref>request.queryparam.size</Ref>
+        <Value>10</Value>
+    </AssignVariable>
+    <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
+</AssignMessage>

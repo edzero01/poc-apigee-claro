@@ -1,6 +1,16 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <TargetEndpoint name="default">
-    <Description>Backend resuelto por el target server poc-api-backend (host distinto por ambiente)</Description>
+    <Description>Backend echo resuelto por el target server poc-api-backend (host distinto por ambiente)</Description>
+    <DefaultFaultRule name="default-fault">
+        <Step>
+            <Name>AM-FaultResponse</Name>
+            <Condition>fault.name != "RaiseFault"</Condition>
+        </Step>
+        <Step>
+            <Name>AM-SetCommonHeaders</Name>
+        </Step>
+        <AlwaysEnforce>true</AlwaysEnforce>
+    </DefaultFaultRule>
     <PreFlow name="PreFlow">
         <Request>
             <Step>
@@ -17,14 +27,21 @@
         <Request/>
         <Response>
             <Step>
-                <Name>AM-SetResponse</Name>
+                <Name>RF-InternalError</Name>
+                <Condition>response.status.code >= 400</Condition>
             </Step>
         </Response>
     </PostFlow>
     <HTTPTargetConnection>
+        <!-- Todo codigo de estado del backend llega al flujo de respuesta: cualquier
+             error del backend se responde como 500 con RF-InternalError, sin exponerlo. -->
+        <Properties>
+            <Property name="success.codes">1xx,2xx,3xx,4xx,5xx</Property>
+        </Properties>
         <LoadBalancer>
             <Server name="poc-api-backend"/>
         </LoadBalancer>
-        <Path>/get</Path>
+        <!-- /anything + pathsuffix: el echo responde cualquier metodo y ruta -->
+        <Path>/anything</Path>
     </HTTPTargetConnection>
 </TargetEndpoint>

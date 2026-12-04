@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <SpikeArrest continueOnError="false" enabled="true" name="SA-SpikeArrest">
     <DisplayName>SA-SpikeArrest</DisplayName>
-    <Rate>30pm</Rate>
+    <!-- Proteccion contra picos: 10 peticiones por segundo (429 si se excede) -->
+    <Rate>10ps</Rate>
     <UseEffectiveCount>true</UseEffectiveCount>
 </SpikeArrest>

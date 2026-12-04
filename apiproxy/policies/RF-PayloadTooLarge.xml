@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<RaiseFault continueOnError="false" enabled="true" name="RF-PayloadTooLarge">
+    <DisplayName>RF-PayloadTooLarge</DisplayName>
+    <FaultResponse>
+        <Set>
+            <Payload contentType="application/json" variablePrefix="@" variableSuffix="#">{
+  "error": {
+    "status": 413,
+    "code": "PAYLOAD_TOO_LARGE",
+    "message": "El payload debe declarar Content-Length y no exceder 2048 bytes",
+    "correlationId": "@correlation.id#"
+  }
+}</Payload>
+            <StatusCode>413</StatusCode>
+            <ReasonPhrase>Payload Too Large</ReasonPhrase>
+        </Set>
+    </FaultResponse>
+    <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
+</RaiseFault>

@@ -1,15 +1,18 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <AssignMessage continueOnError="false" enabled="true" name="AM-SetBackendRequest">
     <DisplayName>AM-SetBackendRequest</DisplayName>
-    <!-- La credencial del consumidor no debe viajar al backend -->
+    <!-- La credencial del consumidor no viaja al backend (x-api-key: contrato anterior);
+         se inyecta la del backend (KVM) y el x-correlation-id de AM-CorrelationId. -->
     <Remove>
         <Headers>
+            <Header name="x-apikey"/>
             <Header name="x-api-key"/>
         </Headers>
     </Remove>
     <Set>
         <Headers>
             <Header name="x-backend-apikey">{private.backend.apikey}</Header>
+            <Header name="x-correlation-id">{correlation.id}</Header>
         </Headers>
     </Set>
     <IgnoreUnresolvedVariables>false</IgnoreUnresolvedVariables>
